@@ -18,7 +18,15 @@ export type ChannelEndpointsControllerCreateChannelEndpointRequestBody =
   | components.CreateWebhookEndpointDto
   | components.CreatePhoneEndpointDto
   | components.CreateMsTeamsChannelEndpointDto
-  | components.CreateMsTeamsUserEndpointDto;
+  | components.CreateMsTeamsUserEndpointDto
+  | components.CreateTelegramChatEndpointDto
+  | components.CreateWebexRoomEndpointDto
+  | components.CreateWebexPersonEndpointDto
+  | components.CreateLineUserEndpointDto
+  | components.CreatePagerDutyServiceEndpointDto
+  | components.CreateOpsgenieIntegrationEndpointDto
+  | components.CreateGrafanaOnCallIntegrationEndpointDto
+  | components.CreateToolWebhookEndpointDto;
 
 export type ChannelEndpointsControllerCreateChannelEndpointRequest = {
   /**
@@ -34,7 +42,15 @@ export type ChannelEndpointsControllerCreateChannelEndpointRequest = {
     | components.CreateWebhookEndpointDto
     | components.CreatePhoneEndpointDto
     | components.CreateMsTeamsChannelEndpointDto
-    | components.CreateMsTeamsUserEndpointDto;
+    | components.CreateMsTeamsUserEndpointDto
+    | components.CreateTelegramChatEndpointDto
+    | components.CreateWebexRoomEndpointDto
+    | components.CreateWebexPersonEndpointDto
+    | components.CreateLineUserEndpointDto
+    | components.CreatePagerDutyServiceEndpointDto
+    | components.CreateOpsgenieIntegrationEndpointDto
+    | components.CreateGrafanaOnCallIntegrationEndpointDto
+    | components.CreateToolWebhookEndpointDto;
 };
 
 export type ChannelEndpointsControllerCreateChannelEndpointResponse = {
@@ -49,7 +65,15 @@ export type ChannelEndpointsControllerCreateChannelEndpointRequestBody$Outbound 
   | components.CreateWebhookEndpointDto$Outbound
   | components.CreatePhoneEndpointDto$Outbound
   | components.CreateMsTeamsChannelEndpointDto$Outbound
-  | components.CreateMsTeamsUserEndpointDto$Outbound;
+  | components.CreateMsTeamsUserEndpointDto$Outbound
+  | components.CreateTelegramChatEndpointDto$Outbound
+  | components.CreateWebexRoomEndpointDto$Outbound
+  | components.CreateWebexPersonEndpointDto$Outbound
+  | components.CreateLineUserEndpointDto$Outbound
+  | components.CreatePagerDutyServiceEndpointDto$Outbound
+  | components.CreateOpsgenieIntegrationEndpointDto$Outbound
+  | components.CreateGrafanaOnCallIntegrationEndpointDto$Outbound
+  | components.CreateToolWebhookEndpointDto$Outbound;
 
 /** @internal */
 export const ChannelEndpointsControllerCreateChannelEndpointRequestBody$outboundSchema:
@@ -64,6 +88,14 @@ export const ChannelEndpointsControllerCreateChannelEndpointRequestBody$outbound
     components.CreatePhoneEndpointDto$outboundSchema,
     components.CreateMsTeamsChannelEndpointDto$outboundSchema,
     components.CreateMsTeamsUserEndpointDto$outboundSchema,
+    components.CreateTelegramChatEndpointDto$outboundSchema,
+    components.CreateWebexRoomEndpointDto$outboundSchema,
+    components.CreateWebexPersonEndpointDto$outboundSchema,
+    components.CreateLineUserEndpointDto$outboundSchema,
+    components.CreatePagerDutyServiceEndpointDto$outboundSchema,
+    components.CreateOpsgenieIntegrationEndpointDto$outboundSchema,
+    components.CreateGrafanaOnCallIntegrationEndpointDto$outboundSchema,
+    components.CreateToolWebhookEndpointDto$outboundSchema,
   ]);
 
 export function channelEndpointsControllerCreateChannelEndpointRequestBodyToJSON(
@@ -85,7 +117,15 @@ export type ChannelEndpointsControllerCreateChannelEndpointRequest$Outbound = {
     | components.CreateWebhookEndpointDto$Outbound
     | components.CreatePhoneEndpointDto$Outbound
     | components.CreateMsTeamsChannelEndpointDto$Outbound
-    | components.CreateMsTeamsUserEndpointDto$Outbound;
+    | components.CreateMsTeamsUserEndpointDto$Outbound
+    | components.CreateTelegramChatEndpointDto$Outbound
+    | components.CreateWebexRoomEndpointDto$Outbound
+    | components.CreateWebexPersonEndpointDto$Outbound
+    | components.CreateLineUserEndpointDto$Outbound
+    | components.CreatePagerDutyServiceEndpointDto$Outbound
+    | components.CreateOpsgenieIntegrationEndpointDto$Outbound
+    | components.CreateGrafanaOnCallIntegrationEndpointDto$Outbound
+    | components.CreateToolWebhookEndpointDto$Outbound;
 };
 
 /** @internal */
@@ -103,6 +143,14 @@ export const ChannelEndpointsControllerCreateChannelEndpointRequest$outboundSche
       components.CreatePhoneEndpointDto$outboundSchema,
       components.CreateMsTeamsChannelEndpointDto$outboundSchema,
       components.CreateMsTeamsUserEndpointDto$outboundSchema,
+      components.CreateTelegramChatEndpointDto$outboundSchema,
+      components.CreateWebexRoomEndpointDto$outboundSchema,
+      components.CreateWebexPersonEndpointDto$outboundSchema,
+      components.CreateLineUserEndpointDto$outboundSchema,
+      components.CreatePagerDutyServiceEndpointDto$outboundSchema,
+      components.CreateOpsgenieIntegrationEndpointDto$outboundSchema,
+      components.CreateGrafanaOnCallIntegrationEndpointDto$outboundSchema,
+      components.CreateToolWebhookEndpointDto$outboundSchema,
     ]),
   }).transform((v) => {
     return remap$(v, {

@@ -1,4 +1,4 @@
-import { describe, expectTypeOf } from 'vitest';
+import { describe, expectTypeOf, it } from 'vitest';
 import { Subscriber } from '../../types';
 import { workflow } from '.';
 
@@ -18,6 +18,7 @@ describe('workflow function types', () => {
           push: unknown;
           chat: unknown;
           inApp: unknown;
+          tool: unknown;
           digest: unknown;
           delay: unknown;
           custom: unknown;

@@ -1,16 +1,14 @@
-import { ClickHouseClient, ClickHouseService, createClickHouseClient } from '@novu/application-generic';
-import { DalService } from '@novu/dal';
+import { ClickHouseClient, createClickHouseClient } from '@novu/application-generic';
+import { type Connection, DalService } from '@novu/dal';
 import { testServer } from '@novu/testing';
 import axios from 'axios';
 import chai from 'chai';
-import { Connection } from 'mongoose';
 import sinon from 'sinon';
-import { ZodError } from 'zod';
+// The generated API SDK validates responses with `zod/v3`, so its validation errors are v3 `ZodError`s.
+import { ZodError } from 'zod/v3';
 import { bootstrap } from '../src/bootstrap';
 
 let databaseConnection: Connection;
-let analyticsConnection: ClickHouseClient | undefined;
-let clickHouseService: ClickHouseService | undefined;
 const dalService = new DalService();
 const isCI = !!process.env.CI;
 
@@ -20,8 +18,8 @@ const logInfo = (...args: unknown[]) => {
   }
 };
 
-const emitWarning = process.emitWarning.bind(process) as (warning: string | Error, ...args: any[]) => void;
-process.emitWarning = ((warning: string | Error, ...args: any[]) => {
+const emitWarning = process.emitWarning.bind(process) as (warning: string | Error, ...args: unknown[]) => void;
+process.emitWarning = ((warning: string | Error, ...args: unknown[]) => {
   const message = typeof warning === 'string' ? warning : (warning?.message ?? '');
 
   if (isCI && message.includes('Duplicate schema index on')) {
@@ -33,15 +31,32 @@ process.emitWarning = ((warning: string | Error, ...args: any[]) => {
 
 async function getDatabaseConnection(): Promise<Connection> {
   if (!databaseConnection) {
-    databaseConnection = await dalService.connect(process.env.MONGO_URL);
+    databaseConnection = await dalService.connect(process.env.MONGO_URL as string);
   }
 
   return databaseConnection;
 }
 
+/**
+ * The root hooks drop the whole Mongo and ClickHouse databases. Without NODE_ENV=test the API
+ * loads apps/api/src/.env, which points at the developer's own databases, so only a test database may be wiped.
+ */
+function assertTestDatabase(kind: string, databaseName: string): void {
+  if (process.env.NODE_ENV === 'test' && databaseName.toLowerCase().includes('test')) {
+    return;
+  }
+
+  throw new Error(
+    `Refusing to wipe the ${kind} database "${databaseName}" with NODE_ENV=${process.env.NODE_ENV ?? '(unset)'}. ` +
+      'The API test setup only wipes test databases; run the tests with NODE_ENV=test (e.g. pnpm test).'
+  );
+}
+
 async function dropDatabase(): Promise<void> {
+  const conn = await getDatabaseConnection();
+  assertTestDatabase('MongoDB', conn.name);
+
   try {
-    const conn = await getDatabaseConnection();
     await conn.dropDatabase();
   } catch (error) {
     console.error('Error dropping the database:', error);
@@ -71,23 +86,11 @@ async function closeDatabaseConnection(): Promise<void> {
   }
 }
 
-async function getClickHouseConnection(): Promise<ClickHouseClient | undefined> {
-  if (!analyticsConnection) {
-    if (!clickHouseService) {
-      clickHouseService = new ClickHouseService();
-      await clickHouseService.init();
-    }
-    analyticsConnection = clickHouseService?.client;
-  }
-
-  return analyticsConnection;
-}
-
 function createClickHouseTestClient(database?: string): ClickHouseClient {
   return createClickHouseClient({
-    url: 'http://localhost:8123',
-    username: 'default',
-    password: '',
+    url: process.env.CLICK_HOUSE_URL || 'http://localhost:8123',
+    username: process.env.CLICK_HOUSE_USER || 'default',
+    password: process.env.CLICK_HOUSE_PASSWORD || '',
     database: database || 'default',
   });
 }
@@ -104,67 +107,25 @@ async function ensureClickHouseDatabase(databaseName: string): Promise<void> {
   }
 }
 
-async function getClickHouseTables(databaseName: string): Promise<string[]> {
-  try {
-    const conn = await getClickHouseConnection();
-    if (!conn) return [];
-
-    const result = await conn.query({
-      query: `SHOW TABLES FROM ${databaseName}`,
-      format: 'JSONEachRow',
-    });
-
-    const tables = (await result.json()) as Array<{ name: string }>;
-
-    return tables.map((t) => t.name);
-  } catch (error) {
-    logInfo(`Could not query tables in ${databaseName}: ${error.message}`);
-
-    return [];
-  }
-}
-
-async function truncateClickHouseTable(databaseName: string, tableName: string): Promise<void> {
-  try {
-    const conn = await getClickHouseConnection();
-    if (!conn) return;
-
-    await conn.exec({ query: `TRUNCATE TABLE IF EXISTS ${databaseName}.${tableName}` });
-    logInfo(`Successfully cleaned table ${tableName}`);
-  } catch (error) {
-    logInfo(`Failed to clean table ${tableName}:`, error.message);
-  }
-}
-
+/**
+ * Drops the test database instead of emptying its tables. The API creates its tables at boot with `CREATE TABLE IF NOT
+ * EXISTS`, so tables kept from an older run would never get the columns added since, unlike CI's fresh ClickHouse.
+ */
 async function cleanupClickHouseDatabase(): Promise<void> {
+  const databaseName = process.env.CLICK_HOUSE_DATABASE || 'test_logs';
+  assertTestDatabase('ClickHouse', databaseName);
+
+  const client = createClickHouseTestClient('default');
   try {
-    const databaseName = process.env.CLICK_HOUSE_DATABASE || 'test_logs';
-    logInfo(`Cleaning up ClickHouse database: ${databaseName}`);
+    logInfo(`Recreating ClickHouse database: ${databaseName}`);
 
+    await client.command({ query: `DROP DATABASE IF EXISTS ${databaseName}` });
     await ensureClickHouseDatabase(databaseName);
-
-    const tables = await getClickHouseTables(databaseName);
-    if (tables.length > 0) {
-      logInfo(`Found ${tables.length} tables: ${tables.join(', ')}`);
-      await Promise.all(tables.map((table) => truncateClickHouseTable(databaseName, table)));
-      logInfo(`Cleaned up ${tables.length} tables in ${databaseName}`);
-    } else {
-      logInfo(`No tables to clean up in ${databaseName}`);
-    }
-
-    logInfo(`ClickHouse database ${databaseName} cleanup completed`);
   } catch (error) {
     logInfo('Analytics database cleanup encountered an issue:', error.message);
     logInfo('This is acceptable for test environment - continuing with test setup');
-  }
-}
-
-async function closeClickHouseConnection(): Promise<void> {
-  if (analyticsConnection) {
-    await analyticsConnection.close();
-  }
-  if (clickHouseService) {
-    await clickHouseService.beforeApplicationShutdown();
+  } finally {
+    await client.close();
   }
 }
 
@@ -379,11 +340,12 @@ after(async () => {
   await dropDatabase();
   await cleanupClickHouseDatabase();
   await closeDatabaseConnection();
-  await closeClickHouseConnection();
 });
 
+// biome-ignore lint/plugin: a failed hook can throw any value; logE2EFailure narrows it
 function getFailedHookError(test: Mocha.Test | undefined): unknown {
   if (!test) return undefined;
+  // biome-ignore lint/suspicious/noExplicitAny: mocha keeps hook errors on the private Suite._beforeEach field
   const suite = test.parent as any;
   if (!suite) return undefined;
   const hooks: Array<{ err?: unknown }> = suite._beforeEach ?? [];

@@ -1,10 +1,16 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import {
+  buildConnectionAuthFromOAuth,
   decryptCredentials,
   GetNovuProviderCredentials,
   GetNovuProviderCredentialsCommand,
+  SLACK_OAUTH_ACCESS_URL,
 } from '@novu/application-generic';
 import {
+  AgentIntegrationRepository,
+  AgentRepository,
+  ChannelConnectionEntity,
+  ChannelConnectionRepository,
   ChannelTypeEnum,
   EnvironmentRepository,
   ICredentialsEntity,
@@ -13,10 +19,21 @@ import {
 } from '@novu/dal';
 import { ChatProviderIdEnum, ENDPOINT_TYPES } from '@novu/shared';
 import axios from 'axios';
+import {
+  assertCanReconnectChannelConnection,
+  assertCanWriteConnection,
+  resolveCallerContextKeys,
+  WorkspaceTarget,
+} from '../../../../channel-connections/usecases/channel-connection.utils';
 import { CreateChannelConnectionCommand } from '../../../../channel-connections/usecases/create-channel-connection/create-channel-connection.command';
 import { CreateChannelConnection } from '../../../../channel-connections/usecases/create-channel-connection/create-channel-connection.usecase';
+import { UpdateChannelConnectionCommand } from '../../../../channel-connections/usecases/update-channel-connection/update-channel-connection.command';
+import { UpdateChannelConnection } from '../../../../channel-connections/usecases/update-channel-connection/update-channel-connection.usecase';
 import { CreateChannelEndpointCommand } from '../../../../channel-endpoints/usecases/create-channel-endpoint/create-channel-endpoint.command';
 import { CreateChannelEndpoint } from '../../../../channel-endpoints/usecases/create-channel-endpoint/create-channel-endpoint.usecase';
+import { AgentInboxFeaturesService } from '../../../../human/services/agent-inbox-features.service';
+import { buildHumanDashboardUrl } from '../../../../shared/helpers/resolve-human-dashboard-base-url';
+import { renderConnectionResultPage } from '../../../../shared/html/connection-result-page';
 import { peekOAuthStatePayload } from '../../generate-chat-oath-url/chat-oauth-state.util';
 import {
   GenerateSlackOauthUrl,
@@ -25,23 +42,31 @@ import {
 import { ChatOauthCallbackResult, ResponseTypeEnum } from '../chat-oauth-callback.response';
 import { SlackOauthCallbackCommand } from './slack-oauth-callback.command';
 
+type SlackOAuthAuthData = {
+  authed_user?: { id?: string };
+  incoming_webhook?: { url: string };
+};
+
 @Injectable()
 export class SlackOauthCallback {
-  private readonly SLACK_ACCESS_URL = 'https://slack.com/api/oauth.v2.access';
-  private readonly SCRIPT_CLOSE_TAB = '<script>window.close();</script>';
-
   constructor(
     private integrationRepository: IntegrationRepository,
     private environmentRepository: EnvironmentRepository,
     private getNovuProviderCredentials: GetNovuProviderCredentials,
+    private channelConnectionRepository: ChannelConnectionRepository,
     private createChannelConnection: CreateChannelConnection,
-    private createChannelEndpoint: CreateChannelEndpoint
+    private updateChannelConnection: UpdateChannelConnection,
+    private createChannelEndpoint: CreateChannelEndpoint,
+    private agentIntegrationRepository: AgentIntegrationRepository,
+    private agentRepository: AgentRepository,
+    private agentInboxFeatures: AgentInboxFeaturesService
   ) {}
 
   async execute(command: SlackOauthCallbackCommand): Promise<ChatOauthCallbackResult> {
     const stateData = await this.decodeSlackState(command.state);
     const integration = await this.getIntegration(stateData);
     const credentials = await this.getIntegrationCredentials(integration);
+    const target = stateData.mode === 'link_user' ? null : await this.resolveWorkspaceTarget(stateData, integration);
 
     const authData = await this.exchangeCodeForAuthData(command.providerCode, credentials);
 
@@ -61,26 +86,8 @@ export class SlackOauthCallback {
        * use only the webhook URL to maintain clear separation of concerns.
        */
       await this.createIncomingWebhookEndpoint(stateData, integration, authData);
-    } else {
-      const isSharedMode = stateData.connectionMode === 'shared';
-      const connection = await this.createChannelConnection.execute(
-        CreateChannelConnectionCommand.create({
-          identifier: stateData.identifier,
-          organizationId: stateData.organizationId,
-          environmentId: stateData.environmentId,
-          integrationIdentifier: integration.identifier,
-          subscriberId: isSharedMode ? undefined : stateData.subscriberId,
-          context: stateData.context,
-          connectionMode: stateData.connectionMode,
-          auth: {
-            accessToken: authData.access_token,
-          },
-          workspace: {
-            id: authData.team.id,
-            name: authData.team.name,
-          },
-        })
-      );
+    } else if (target) {
+      const connection = await this.upsertWorkspaceConnection(stateData, integration, target, authData);
       if (stateData.autoLinkUser === true && stateData.subscriberId && authData.authed_user?.id) {
         await this.createChannelEndpoint.execute(
           CreateChannelEndpointCommand.create({
@@ -90,11 +97,19 @@ export class SlackOauthCallback {
             connectionIdentifier: connection.identifier,
             subscriberId: stateData.subscriberId,
             context: stateData.context,
+            contextKeys: stateData.contextKeys,
             type: ENDPOINT_TYPES.SLACK_USER,
             endpoint: { userId: authData.authed_user.id },
+            // userId comes from the verified Slack OAuth token exchange.
+            platformIdentityVerified: true,
           })
         );
       }
+    }
+
+    const humanRelayUrl = await this.humanRelayResultUrl(integration, 'connected');
+    if (humanRelayUrl) {
+      return { type: ResponseTypeEnum.URL, result: humanRelayUrl };
     }
 
     if (credentials.redirectUrl) {
@@ -103,11 +118,175 @@ export class SlackOauthCallback {
 
     return {
       type: ResponseTypeEnum.HTML,
-      result: this.SCRIPT_CLOSE_TAB,
+      result: renderConnectionResultPage({
+        status: 'success',
+        title: 'Connection complete',
+        heading: "You're all set",
+        message: 'Your Slack workspace is connected and ready to use.',
+      }),
     };
   }
 
-  private async linkUserEndpoint(stateData: StateData, integration: IntegrationEntity, authData: any): Promise<void> {
+  /**
+   * Where an Agent Inbox Slack install should land when the callback cannot finish.
+   * Returns null for every other Slack app, and for a state we cannot read, so those
+   * callers keep their existing error response.
+   */
+  async resolveHumanRelayErrorRedirect(state: string): Promise<string | null> {
+    try {
+      const preliminary = peekOAuthStatePayload<{ providerId?: ChatProviderIdEnum }>(state);
+      if (preliminary.providerId !== ChatProviderIdEnum.Slack && preliminary.providerId !== ChatProviderIdEnum.Novu) {
+        return null;
+      }
+
+      const stateData = await this.decodeSlackState(state);
+      const integration = await this.getIntegration(stateData);
+
+      return await this.humanRelayResultUrl(integration, 'error');
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Agent Inbox installs always return to the public result page, including ones already
+   * in a workspace. A Slack app can be linked to more than one agent, so any `human_relay`
+   * link is enough — picking a single link can miss the Agent Inbox agent.
+   */
+  private async humanRelayResultUrl(
+    integration: IntegrationEntity,
+    status: 'connected' | 'error'
+  ): Promise<string | null> {
+    const links = await this.agentIntegrationRepository.find(
+      {
+        _integrationId: integration._id,
+        _environmentId: integration._environmentId,
+        _organizationId: integration._organizationId,
+      },
+      ['_agentId']
+    );
+    const agentIds = links.flatMap((link) => (link._agentId ? [link._agentId] : []));
+    if (agentIds.length === 0) {
+      return null;
+    }
+
+    const humanRelay = await this.agentRepository.findOne(
+      {
+        _id: { $in: agentIds },
+        runtime: 'human_relay',
+        _environmentId: integration._environmentId,
+        _organizationId: integration._organizationId,
+      },
+      ['_id', '_organizationId', 'look']
+    );
+    if (!humanRelay) {
+      return null;
+    }
+
+    // The page has nothing else to tell whose agent it is, so the link carries the look its mascot shows there.
+    const look = await this.agentInboxFeatures.mascotLookOf(humanRelay);
+
+    return buildHumanDashboardUrl('/connect/slack/result', {
+      status,
+      ...(look ? { shape: look.shape, color: look.color } : {}),
+    });
+  }
+
+  /** Finds the connection a connect flow would write and checks the caller may write it, before any provider call. */
+  private async resolveWorkspaceTarget(stateData: StateData, integration: IntegrationEntity): Promise<WorkspaceTarget> {
+    const subscriberId = stateData.connectionMode === 'shared' ? undefined : stateData.subscriberId;
+    const existingConnection = await this.findExistingConnection(stateData, integration, subscriberId);
+    assertCanWriteConnection(stateData, existingConnection);
+
+    return { subscriberId, existingConnection };
+  }
+
+  private async upsertWorkspaceConnection(
+    stateData: StateData,
+    integration: IntegrationEntity,
+    { subscriberId, existingConnection }: WorkspaceTarget,
+    authData: {
+      access_token: string;
+      refresh_token?: string;
+      expires_in?: number;
+      team: { id: string; name: string };
+      bot_user_id?: string;
+    }
+  ): Promise<ChannelConnectionEntity> {
+    const auth = buildConnectionAuthFromOAuth(authData);
+    // `bot_user_id` (the bot's Slack `U…` identity in this workspace) is required for channel-mention
+    // detection in multi-workspace mode — persist it so the inbound adapter can bind it per request.
+    const workspace = { id: authData.team.id, name: authData.team.name, botUserId: authData.bot_user_id };
+
+    if (existingConnection) {
+      return await this.updateChannelConnection.execute(
+        UpdateChannelConnectionCommand.create({
+          identifier: existingConnection.identifier,
+          channelConnectionId: existingConnection._id,
+          organizationId: stateData.organizationId,
+          environmentId: stateData.environmentId,
+          auth,
+          workspace,
+        })
+      );
+    }
+
+    return await this.createChannelConnection.execute(
+      CreateChannelConnectionCommand.create({
+        identifier: stateData.identifier,
+        organizationId: stateData.organizationId,
+        environmentId: stateData.environmentId,
+        integrationIdentifier: integration.identifier,
+        subscriberId,
+        context: stateData.context,
+        contextKeys: stateData.contextKeys,
+        connectionMode: stateData.connectionMode,
+        auth,
+        workspace,
+      })
+    );
+  }
+
+  private async findExistingConnection(
+    stateData: StateData,
+    integration: IntegrationEntity,
+    subscriberId: string | undefined
+  ): Promise<ChannelConnectionEntity | null> {
+    const contextKeys = resolveCallerContextKeys(stateData);
+
+    if (stateData.identifier) {
+      const connectionByIdentifier = await this.channelConnectionRepository.findOne({
+        identifier: stateData.identifier,
+        _organizationId: stateData.organizationId,
+        _environmentId: stateData.environmentId,
+      });
+
+      if (connectionByIdentifier) {
+        assertCanReconnectChannelConnection(connectionByIdentifier, {
+          subscriberId: stateData.subscriberId,
+          contextKeys,
+        });
+
+        return connectionByIdentifier;
+      }
+    }
+
+    const contextQuery = this.channelConnectionRepository.buildContextExactMatchQuery(contextKeys);
+
+    return await this.channelConnectionRepository.findOne({
+      _organizationId: stateData.organizationId,
+      _environmentId: stateData.environmentId,
+      integrationIdentifier: integration.identifier,
+      subscriberId,
+      ...contextQuery,
+    });
+  }
+
+  private async linkUserEndpoint(
+    stateData: StateData,
+    integration: IntegrationEntity,
+    authData: SlackOAuthAuthData
+  ): Promise<void> {
     if (!stateData.subscriberId) {
       throw new BadRequestException('subscriberId is required for link_user mode');
     }
@@ -126,8 +305,11 @@ export class SlackOauthCallback {
         connectionIdentifier: stateData.identifier,
         subscriberId: stateData.subscriberId,
         context: stateData.context,
+        contextKeys: stateData.contextKeys,
         type: ENDPOINT_TYPES.SLACK_USER,
         endpoint: { userId },
+        // userId comes from the verified Slack OAuth token exchange.
+        platformIdentityVerified: true,
       })
     );
   }
@@ -135,7 +317,7 @@ export class SlackOauthCallback {
   private async createIncomingWebhookEndpoint(
     stateData: StateData,
     integration: IntegrationEntity,
-    authData: any
+    authData: SlackOAuthAuthData & { incoming_webhook: { url: string } }
   ): Promise<void> {
     if (!stateData.subscriberId) {
       throw new BadRequestException('subscriberId is required for incoming webhook');
@@ -146,6 +328,7 @@ export class SlackOauthCallback {
         organizationId: stateData.organizationId,
         environmentId: stateData.environmentId,
         context: stateData.context,
+        contextKeys: stateData.contextKeys,
         integrationIdentifier: integration.identifier,
         subscriberId: stateData.subscriberId,
         type: ENDPOINT_TYPES.WEBHOOK,
@@ -193,7 +376,7 @@ export class SlackOauthCallback {
   private async getDemoNovuSlackCredentials(integration: IntegrationEntity): Promise<ICredentialsEntity> {
     return await this.getNovuProviderCredentials.execute(
       GetNovuProviderCredentialsCommand.create({
-        channelType: integration.channel,
+        channelType: integration.channel ?? ChannelTypeEnum.CHAT,
         providerId: integration.providerId,
         environmentId: integration._environmentId,
         organizationId: integration._organizationId,
@@ -218,7 +401,7 @@ export class SlackOauthCallback {
       },
     };
 
-    const res = await axios.post(this.SLACK_ACCESS_URL, body, config);
+    const res = await axios.post(SLACK_OAUTH_ACCESS_URL, body, config);
 
     if (res?.data?.ok === false) {
       const metaData = res?.data?.response_metadata?.messages?.join(', ');

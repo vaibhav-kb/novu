@@ -18,13 +18,13 @@ type ConfirmationModalProps = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onConfirm: () => void;
-  title: string;
+  title: ReactNode;
   description: ReactNode;
   confirmButtonText: string;
   confirmTrailingIcon?: IconType;
   isLoading?: boolean;
   isConfirmDisabled?: boolean;
-  confirmButtonVariant?: 'primary' | 'error';
+  confirmButtonVariant?: 'primary' | 'secondary' | 'error';
 };
 
 export const ConfirmationModal = ({

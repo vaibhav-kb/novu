@@ -1,11 +1,37 @@
 import { Liquid } from 'liquidjs';
 import { describe, expect, it } from 'vitest';
+import { renderLiquidJson } from './compile-json-control-values';
 import { createLiquidEngine, defaultOutputEscape, stringifyDataStructureWithSingleQuotes } from './liquid.utils';
 
 describe('createLiquidEngine', () => {
   it('should create a Liquid instance with default configuration', () => {
     const engine = createLiquidEngine();
     expect(engine).toBeInstanceOf(Liquid);
+  });
+
+  describe('file tags', () => {
+    // package.json exists in the test cwd, so a disk-backed engine would return its contents.
+    const fileTemplates = [
+      "{% render 'package.json' %}",
+      "{% include 'package.json' %}",
+      "{% layout 'package.json' %}",
+      "{% assign f = 'package' | append: '.json' %}{% render f %}",
+      `{% render '${process.cwd()}/package.json' %}`,
+      "{% render 'constructor' %}",
+    ];
+
+    it.each(fileTemplates)('should not read files from disk for %s', async (template) => {
+      const engine = createLiquidEngine();
+
+      await expect(engine.parseAndRender(template, {})).rejects.toThrow(/ENOENT/);
+      expect(() => engine.parseAndRenderSync(template, {})).toThrow(/ENOENT/);
+    });
+
+    it('should not let options re-enable filesystem access', async () => {
+      const engine = createLiquidEngine({ root: [process.cwd()], partials: [process.cwd()] });
+
+      await expect(engine.parseAndRender("{% render 'package.json' %}", {})).rejects.toThrow(/ENOENT/);
+    });
   });
 
   it('should register the default json filter', async () => {
@@ -119,10 +145,7 @@ describe('createLiquidEngine', () => {
       ],
     };
 
-    // Simulate the same approach as in the Client class
-    const templateString = engine.parse(JSON.stringify(templateControls));
-
-    const compiledString = await engine.render(templateString, {
+    const compiledString = await renderLiquidJson(engine, JSON.stringify(templateControls), {
       payload: event.payload,
       subscriber: event.subscriber,
       steps: event.state.reduce(
@@ -185,8 +208,7 @@ describe('createLiquidEngine', () => {
       },
     };
 
-    const templateString = engine.parse(JSON.stringify(controls));
-    const rendered = await engine.render(templateString, data);
+    const rendered = await renderLiquidJson(engine, JSON.stringify(controls), data);
     const result = JSON.parse(rendered);
 
     expect(result.email.subject).toBe('Welcome John');

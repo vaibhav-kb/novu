@@ -2,18 +2,20 @@ import { Injectable } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
 import {
   BuildStepIssuesUsecase,
+  computeWorkflowStatus,
   GetWorkflowUseCase,
   GetWorkflowWithPreferencesUseCase,
   Instrument,
   InstrumentUsecase,
   PinoLogger,
+  ResourceValidatorService,
+  resolveStepControlSchemas,
   SendWebhookMessage,
-  stepTypeToControlSchema,
   WorkflowResponseDto,
   WorkflowWithPreferencesResponseDto,
 } from '@novu/application-generic';
 import { LocalizationResourceEnum, NotificationTemplateEntity, NotificationTemplateRepository } from '@novu/dal';
-import { UserSessionData, WebhookEventEnum, WebhookObjectTypeEnum, WorkflowStatusEnum } from '@novu/shared';
+import { UserSessionData, WebhookEventEnum, WebhookObjectTypeEnum } from '@novu/shared';
 import { MANAGE_TRANSLATIONS } from '../../../shared/constants';
 import { PatchWorkflowCommand } from './patch-workflow.command';
 
@@ -26,7 +28,8 @@ export class PatchWorkflowUsecase {
     private buildStepIssuesUsecase: BuildStepIssuesUsecase,
     private moduleRef: ModuleRef,
     private logger: PinoLogger,
-    private sendWebhookMessage: SendWebhookMessage
+    private sendWebhookMessage: SendWebhookMessage,
+    private resourceValidatorService: ResourceValidatorService
   ) {
     this.logger.setContext(this.constructor.name);
   }
@@ -34,6 +37,13 @@ export class PatchWorkflowUsecase {
   @InstrumentUsecase()
   async execute(command: PatchWorkflowCommand): Promise<WorkflowResponseDto> {
     const persistedWorkflow = await this.fetchWorkflow(command);
+
+    if (command.active === true && !persistedWorkflow.active) {
+      await this.resourceValidatorService.validateActiveWorkflowLimit(
+        command.user.environmentId,
+        persistedWorkflow._id
+      );
+    }
 
     const transientWorkflow = this.patchWorkflowFields(persistedWorkflow, command);
 
@@ -47,18 +57,24 @@ export class PatchWorkflowUsecase {
       await this.toggleV2TranslationsForWorkflow(persistedWorkflow.triggers[0].identifier, command);
     }
 
+    transientWorkflow.status = computeWorkflowStatus(transientWorkflow.active ?? false, transientWorkflow.steps);
+
     await this.persistWorkflow(transientWorkflow, command.user);
 
     const updatedWorkflow = await this.getWorkflowUseCase.execute({
       workflowIdOrInternalId: command.workflowIdOrInternalId,
       user: command.user,
+      // Read-after-write: must reflect the preferences we just persisted.
+      skipPreferencesCache: true,
     });
 
     await this.sendWebhookMessage.execute({
       eventType: WebhookEventEnum.WORKFLOW_UPDATED,
       objectType: WebhookObjectTypeEnum.WORKFLOW,
       payload: {
+        // biome-ignore lint/plugin: webhook payloads carry the workflow DTO as a loose JSON object
         object: updatedWorkflow as unknown as Record<string, unknown>,
+        // biome-ignore lint/plugin: webhook payloads carry the workflow DTO as a loose JSON object
         previousObject: persistedWorkflow as unknown as Record<string, unknown>,
       },
       organizationId: command.user.organizationId,
@@ -87,9 +103,16 @@ export class PatchWorkflowUsecase {
     for (const step of workflow.steps) {
       if (!step._templateId || !step.template?.type) continue;
 
-      const controlSchemas = step.template?.controls || stepTypeToControlSchema[step.template.type];
+      const controlSchemas = resolveStepControlSchemas({
+        stepType: step.template.type,
+        // biome-ignore lint/style/noNonNullAssertion: a persisted workflow has an origin before its step issues are rebuilt
+        workflowOrigin: workflow.origin!,
+        existingControls: step.template?.controls,
+        stepResolverHash: step.template?.stepResolverHash,
+      });
 
       const stepIssues = await this.buildStepIssuesUsecase.execute({
+        // biome-ignore lint/style/noNonNullAssertion: a persisted workflow has an origin before its step issues are rebuilt
         workflowOrigin: workflow.origin!,
         user: userSessionData,
         stepInternalId: step._templateId,
@@ -131,10 +154,6 @@ export class PatchWorkflowUsecase {
       transientWorkflow.tags = command.tags;
     }
 
-    if (command.active !== undefined && command.active !== null) {
-      transientWorkflow.status = command.active ? WorkflowStatusEnum.ACTIVE : WorkflowStatusEnum.INACTIVE;
-    }
-
     return transientWorkflow;
   }
 
@@ -146,6 +165,7 @@ export class PatchWorkflowUsecase {
       },
       {
         ...workflowWithIssues,
+        _updatedBy: userSessionData._id,
       }
     );
   }

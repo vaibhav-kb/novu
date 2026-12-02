@@ -5,11 +5,16 @@ import {
   ConditionsFilterCommand,
   CreateExecutionDetails,
   CreateExecutionDetailsCommand,
+  DeferReasonEnum,
   DetailEnum,
   DurationUtils,
+  getCachedEnvironment,
   getDigestType,
+  getEffectiveJobOverrides,
+  getEffectiveJobPayload,
   getNestedValue,
   IFilterVariables,
+  InMemoryLRUCacheService,
   InstrumentUsecase,
   isDynamicOutput,
   isLookBackDigestOutput,
@@ -21,23 +26,28 @@ import {
   NormalizeVariablesCommand,
   PinoLogger,
   RedisThrottleService,
+  resolveThrottleGrouping,
   StandardQueueService,
   StepRunRepository,
   StepRunStatus,
+  StepRunV2Writer,
   TierRestrictionsValidateCommand,
   TierRestrictionsValidateUsecase,
   WorkflowRunStatusEnum,
 } from '@novu/application-generic';
 import {
+  ContextRepository,
+  EnvironmentEntity,
+  EnvironmentRepository,
+  EnvironmentVariableRepository,
   JobEntity,
   JobRepository,
   JobStatusEnum,
   NotificationRepository,
-  NotificationTemplateEntity,
   SubscriberRepository,
   TopicPreferenceEvaluation,
 } from '@novu/dal';
-import { DelayOutput, DigestOutput, ExecuteOutput } from '@novu/framework/internal';
+import { ContextResolved, DelayOutput, DigestOutput, ExecuteOutput } from '@novu/framework/internal';
 import {
   castUnitToDigestUnitEnum,
   DelayTypeEnum,
@@ -59,6 +69,8 @@ import { parseExpression as parseCronExpression } from 'cron-parser';
 import { differenceInMilliseconds } from 'date-fns';
 import { formatInTimeZone } from 'date-fns-tz';
 import _ from 'lodash';
+import { buildWorkflowEnvVariables, getCachedEnvironmentVariables, WorkflowEnvVariables } from '../../../shared/utils';
+import type { ExecuteBridgeJobResult } from '../execute-bridge-job';
 import { ExecuteBridgeJob, ExecuteBridgeJobCommand } from '../execute-bridge-job';
 import { AddJobCommand } from './add-job.command';
 import { MergeOrCreateDigestCommand } from './merge-or-create-digest.command';
@@ -68,6 +80,17 @@ import { validateDigest } from './validation';
 export enum BackoffStrategiesEnum {
   WEBHOOK_FILTER_BACKOFF = 'webhookFilterBackoff',
 }
+
+/**
+ * Groups the job's EventBridge schedule when the delay outlives the SQS cap.
+ * Only the deferring step types appear here; anything else that reaches
+ * queueJob is either immediate or a schedule extension, both handled below.
+ */
+const DEFER_REASON_BY_STEP_TYPE: Partial<Record<StepTypeEnum, DeferReasonEnum>> = {
+  [StepTypeEnum.DELAY]: DeferReasonEnum.DELAY,
+  [StepTypeEnum.DIGEST]: DeferReasonEnum.DIGEST,
+  [StepTypeEnum.THROTTLE]: DeferReasonEnum.THROTTLE,
+};
 
 /*
  * @description: This is the result of the add job usecase
@@ -100,7 +123,12 @@ export class AddJob {
     private subscriberRepository: SubscriberRepository,
     private redisThrottleService: RedisThrottleService,
     private notificationRepository: NotificationRepository,
-    private logger: PinoLogger
+    private logger: PinoLogger,
+    private stepRunV2Writer: StepRunV2Writer,
+    private contextRepository: ContextRepository,
+    private environmentRepository: EnvironmentRepository,
+    private environmentVariableRepository: EnvironmentVariableRepository,
+    private inMemoryLRUCacheService: InMemoryLRUCacheService
   ) {
     this.logger.setContext(this.constructor.name);
   }
@@ -133,6 +161,14 @@ export class AddJob {
         _id: job._notificationId,
         _environmentId: job._environmentId,
       }));
+
+    // Payload-dedup: hydrate the trigger payload from the parent notification
+    // when the job doesn't carry one, so delay/throttle/digest key resolution
+    // below keeps working. A present job.payload is authoritative.
+    job.payload = getEffectiveJobPayload(job, notification);
+    // Overrides-dedup: same rule for trigger overrides, which delay and digest
+    // durations read (`overrides.delay`).
+    job.overrides = getEffectiveJobOverrides(job, notification);
 
     const topicsContext =
       notification?.topics && notification.topics.length > 0
@@ -191,22 +227,38 @@ export class AddJob {
     };
   }
 
+  // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: pre-existing deferred-job (digest/delay) orchestration is outside this change
   private async executeDeferredJob(command: AddJobCommand): Promise<AddJobResult> {
     const { job } = command;
 
     let digestAmount: number | undefined;
     let delayAmount: number | undefined;
 
-    const variables = await this.normalizeVariablesUsecase.execute(
-      NormalizeVariablesCommand.create({
-        filters: command.job.step.filters || [],
-        environmentId: command.environmentId,
-        organizationId: command.organizationId,
-        userId: command.userId,
-        step: job.step,
-        job,
-      })
-    );
+    /*
+     * Channel steps resolve context, actor and env in SendMessage. Deferred steps (delay, digest,
+     * throttle) must do the same here, or their step conditions and the bridge `skip` check see
+     * empty values for them.
+     */
+    const [variables, context, actor, environment] = await Promise.all([
+      this.normalizeVariablesUsecase.execute(
+        NormalizeVariablesCommand.create({
+          filters: command.job.step.filters || [],
+          environmentId: command.environmentId,
+          organizationId: command.organizationId,
+          userId: command.userId,
+          step: job.step,
+          job,
+        })
+      ),
+      this.resolveContext(command),
+      this.resolveActor(command),
+      this.resolveEnvironment(command),
+    ]);
+    variables.context = context;
+
+    if (actor) {
+      variables.actor = actor;
+    }
 
     const shouldRun = await this.conditionsFilter.filter(
       ConditionsFilterCommand.create({
@@ -222,7 +274,7 @@ export class AddJob {
 
     const filterVariables = shouldRun.variables;
     const filtered = !shouldRun.passed;
-    const bridgeResponse = await this.fetchBridgeData(command, filterVariables);
+    const bridgeResponse = await this.fetchBridgeData(command, filterVariables, environment);
 
     if (filtered || bridgeResponse?.options?.skip) {
       return {
@@ -349,10 +401,15 @@ export class AddJob {
       throw new Error('Defer duration limit exceeded');
     }
 
-    const updatedJob = await this.jobRepository.findOne({
-      _id: job._id,
-      _environmentId: job._environmentId,
-    });
+    const jobQuery = { _id: job._id, _environmentId: job._environmentId };
+    const updatedJob =
+      delay > 0
+        ? await this.jobRepository.findOneAndUpdate(
+            jobQuery,
+            { $set: { waitUntil: (bridgeDelayAmountDate ?? new Date(Date.now() + delay)).toISOString() } },
+            { new: true }
+          )
+        : await this.jobRepository.findOne(jobQuery);
 
     if (!updatedJob) {
       throw new Error(`Job with id ${job._id} not found`);
@@ -361,6 +418,7 @@ export class AddJob {
     await this.stepRunRepository.create(updatedJob, {
       status: JobStatusEnum.DELAYED,
     });
+    this.stepRunV2Writer.write(updatedJob);
 
     await this.queueJob({ job, delay, untilDate: bridgeDelayAmountDate, timezone: subscriber?.timezone });
 
@@ -411,13 +469,24 @@ export class AddJob {
     const { job } = command;
 
     this.logger.trace(`Updating status to queued for job ${job._id}`);
-    await this.jobRepository.updateStatus(command.environmentId, job._id, JobStatusEnum.QUEUED);
+    const queuedJob = await this.jobRepository.updateStatus(command.environmentId, job._id, JobStatusEnum.QUEUED);
 
     await this.stepRunRepository.create(job, {
       status: JobStatusEnum.QUEUED,
     });
+    this.stepRunV2Writer.write(queuedJob);
 
     await this.queueJob({ job, delay: 0, untilDate: null });
+
+    /*
+     * The message now exists, so the claim-to-enqueue crash window is over: without
+     * this, a redelivered parent would treat a backlogged-but-live child as stranded
+     * and enqueue a duplicate message. Only claimed children carry the flag — chain
+     * roots enter as PENDING and skip the write.
+     */
+    if (job.awaitingEnqueue) {
+      await this.jobRepository.markEnqueued(command.environmentId, job._id);
+    }
 
     return {
       workflowStatus: null,
@@ -549,7 +618,7 @@ export class AddJob {
       })
     );
 
-    await this.jobRepository.updateOne(
+    const failedJob = await this.jobRepository.findOneAndUpdate(
       { _id: job._id, _environmentId: command.environmentId },
       {
         $set: {
@@ -560,12 +629,14 @@ export class AddJob {
             stack: error.stack,
           },
         },
-      }
+      },
+      { new: true }
     );
 
     await this.stepRunRepository.create(job, {
       status: JobStatusEnum.FAILED,
     });
+    this.stepRunV2Writer.write(failedJob);
 
     return {
       workflowStatus: WorkflowRunStatusEnum.ERROR,
@@ -573,17 +644,86 @@ export class AddJob {
     };
   }
 
+  private async resolveContext(command: AddJobCommand): Promise<ContextResolved> {
+    const contextKeys = command.job.contextKeys ?? [];
+
+    if (contextKeys.length === 0) {
+      return {} as ContextResolved;
+    }
+
+    const contexts = await this.contextRepository.findByKeys(
+      command.environmentId,
+      command.organizationId,
+      contextKeys
+    );
+
+    return contexts.reduce((acc, context) => {
+      acc[context.type] = {
+        id: context.id,
+        data: context.data,
+      };
+
+      return acc;
+    }, {} as ContextResolved);
+  }
+
+  private async resolveActor(command: AddJobCommand): Promise<IFilterVariables['actor']> {
+    const { actorId } = command.job;
+
+    if (!actorId) {
+      return undefined;
+    }
+
+    // Cached per subscriber, the same lookup NormalizeVariables uses for the subscriber.
+    return (
+      (await this.normalizeVariablesUsecase.getSubscriberBySubscriberId({
+        subscriberId: actorId,
+        _environmentId: command.environmentId,
+      })) ?? undefined
+    );
+  }
+
+  /**
+   * The environment and the `env` variables the bridge receives. Both reads go through the
+   * worker's in-memory LRU cache shared with SendMessage, and the environment is handed to
+   * ExecuteBridgeJob so it does not read it again. Secrets stay masked: deferred steps never
+   * authenticate outbound requests.
+   */
+  private async resolveEnvironment(
+    command: AddJobCommand
+  ): Promise<{ entity: EnvironmentEntity; env: WorkflowEnvVariables } | undefined> {
+    const { environmentId, organizationId } = command;
+    const [entity, envVars] = await Promise.all([
+      getCachedEnvironment(this.inMemoryLRUCacheService, this.environmentRepository, {
+        environmentId,
+        organizationId,
+      }),
+      getCachedEnvironmentVariables(this.inMemoryLRUCacheService, this.environmentVariableRepository, {
+        environmentId,
+        organizationId,
+        includeSecrets: false,
+      }),
+    ]);
+
+    if (!entity) {
+      // ExecuteBridgeJob reads it again and reports the missing environment.
+      return undefined;
+    }
+
+    return { entity, env: buildWorkflowEnvVariables(envVars, entity) };
+  }
+
   private async fetchBridgeData(
     command: AddJobCommand,
     filterVariables: IFilterVariables,
-    workflow?: NotificationTemplateEntity
-  ): Promise<ExecuteOutput | null> {
+    environment?: { entity: EnvironmentEntity; env: WorkflowEnvVariables }
+  ): Promise<ExecuteBridgeJobResult | null> {
     const response = await this.executeBridgeJob.execute(
       ExecuteBridgeJobCommand.create({
         identifier: command.job.identifier,
         ...command,
-        variables: filterVariables,
-        workflow,
+        variables: { ...filterVariables, ...(environment && { env: environment.env }) },
+        environment: environment?.entity,
       })
     );
 
@@ -707,7 +847,7 @@ export class AddJob {
     if (isDynamicOutput(outputs)) {
       metadata = {
         type: DelayTypeEnum.DYNAMIC,
-        dynamicKey: (outputs as unknown as { dynamicKey: string }).dynamicKey,
+        dynamicKey: (outputs as { dynamicKey?: string }).dynamicKey,
       } as IDelayDynamicMetadata;
 
       await this.jobRepository.updateOne(
@@ -815,7 +955,7 @@ export class AddJob {
   private async handleThrottle(
     command: AddJobCommand,
     job: JobEntity,
-    bridgeResponse: ExecuteOutput | null
+    bridgeResponse: ExecuteBridgeJobResult | null
   ): Promise<{ shouldSkip: boolean; executionCount?: number; threshold?: number; throttledUntil?: string }> {
     // Get throttle configuration from bridge response or job step
     const throttleConfig = bridgeResponse?.outputs || {};
@@ -865,7 +1005,11 @@ export class AddJob {
       throw new Error('Step ID is required for throttle reservation');
     }
 
-    const throttleValue = throttleKey ? getNestedValue(job.payload, throttleKey as string) : 'default';
+    const { throttleKey: groupingKey, throttleValue } = resolveThrottleGrouping(
+      bridgeResponse?.sourceControls?.throttleKey,
+      throttleKey,
+      job.payload
+    );
 
     const throttleJobId = `${job._id}:${Date.now()}`;
 
@@ -878,8 +1022,8 @@ export class AddJob {
       windowMs,
       limit: threshold as number,
       nowMs,
-      throttleKey: (throttleKey as string) || 'default',
-      throttleValue: throttleValue,
+      throttleKey: groupingKey,
+      throttleValue,
     });
 
     this.logger.debug(
@@ -1010,7 +1154,7 @@ export class AddJob {
       `Job ${job._id} throttled: ${throttleResult.executionCount} executions exceed threshold ${throttleResult.threshold as number}`
     );
 
-    await this.jobRepository.updateOne(
+    const throttledJob = await this.jobRepository.findOneAndUpdate(
       { _id: job._id, _environmentId: command.environmentId },
       {
         $set: {
@@ -1022,12 +1166,14 @@ export class AddJob {
             throttledUntil: throttleResult.throttledUntil,
           },
         },
-      }
+      },
+      { new: true }
     );
 
     await this.stepRunRepository.create(job, {
       status: JobStatusEnum.SKIPPED,
     });
+    this.stepRunV2Writer.write(throttledJob);
 
     const childJobsUpdated = await this.jobRepository.updateAllChildJobStatus(job, JobStatusEnum.SKIPPED, job._id);
 
@@ -1035,6 +1181,7 @@ export class AddJob {
       await this.stepRunRepository.createMany(childJobsUpdated, {
         status: JobStatusEnum.SKIPPED,
       });
+      this.stepRunV2Writer.writeMany(childJobsUpdated);
 
       await this.createExecutionDetails.execute(
         CreateExecutionDetailsCommand.create({
@@ -1079,6 +1226,15 @@ export class AddJob {
       options.attempts = this.standardQueueService.DEFAULT_ATTEMPTS;
     }
 
+    /*
+     * The standard queue dedups on the job id, so a re-enqueue of a job that is still queued or
+     * running collapses onto the live entry. A schedule extension re-queues a job whose entry is
+     * the one currently being processed, so it needs an id of its own or the step would never be
+     * delivered. The counter advances on every extension, so an extended job carries no dedup
+     * protection - the atomic claim in JobRepository is what keeps that case correct.
+     */
+    options.jobId = job.scheduleExtensionsCount ? `${job._id}-ext${job.scheduleExtensionsCount}` : job._id;
+
     await this.standardQueueService.add({
       name: job._id,
       data: {
@@ -1089,11 +1245,24 @@ export class AddJob {
       },
       groupId: job._organizationId,
       options,
+      deferReason: this.resolveDeferReason(job),
     });
 
     if (delay) {
       await this.createDelayExecutionDetails(job, delay, untilDate, timezone);
     }
+  }
+
+  /**
+   * A quiet-hours extension re-queues a channel-typed job, so the step type
+   * alone cannot tell the two apart - the extension counter can.
+   */
+  private resolveDeferReason(job: JobEntity): DeferReasonEnum {
+    if (job.scheduleExtensionsCount) {
+      return DeferReasonEnum.SCHEDULE_EXTENSION;
+    }
+
+    return (job.type && DEFER_REASON_BY_STEP_TYPE[job.type]) || DeferReasonEnum.DELAY;
   }
 
   private async createDelayExecutionDetails(job: JobEntity, delay: number, untilDate: Date | null, timezone?: string) {
@@ -1158,6 +1327,7 @@ const DEFERRED_JOB_TYPE_MAP: Record<StepTypeEnum, boolean> = {
   [StepTypeEnum.SMS]: false,
   [StepTypeEnum.CHAT]: false,
   [StepTypeEnum.PUSH]: false,
+  [StepTypeEnum.TOOL]: false,
 };
 
 function isJobDeferredType(jobType: StepTypeEnum | undefined): boolean {

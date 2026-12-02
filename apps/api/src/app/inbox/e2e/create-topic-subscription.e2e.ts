@@ -1,10 +1,12 @@
-import { StepTypeEnum } from '@novu/shared';
+import { TopicRepository } from '@novu/dal';
+import { StepTypeEnum, TOPIC_SUBSCRIPTION_IDENTIFIER_MAX_LENGTH } from '@novu/shared';
 import { UserSession } from '@novu/testing';
 import { expect } from 'chai';
 import { CreateTopicSubscriptionRequestDto } from '../dtos/create-topic-subscription-request.dto';
 
 describe('Create topic subscription - /inbox/topics/:topicKey/subscriptions (POST) #novu-v2', () => {
   let session: UserSession;
+  const topicRepository = new TopicRepository();
 
   beforeEach(async () => {
     session = new UserSession();
@@ -120,6 +122,69 @@ describe('Create topic subscription - /inbox/topics/:topicKey/subscriptions (POS
     );
     expect(subscriptionResponse.body.data.preferences).to.exist;
     expect(subscriptionResponse.body.data.preferences.length).to.equal(1);
+  });
+
+  it('should reject user-provided subscription identifiers longer than 512 characters', async () => {
+    const topicKey = `topic-${Date.now()}`;
+    const tooLongIdentifier = 'a'.repeat(TOPIC_SUBSCRIPTION_IDENTIFIER_MAX_LENGTH + 1);
+
+    const subscriptionResponse = await createSubscription({
+      session,
+      topicKey,
+      body: {
+        identifier: tooLongIdentifier,
+      },
+    });
+
+    expect(subscriptionResponse.status).to.equal(422);
+  });
+
+  it('should allow auto-generated subscription identifiers when no custom identifier is provided', async () => {
+    const topicKey = `topic-${Date.now()}`;
+
+    const subscriptionResponse = await createSubscription({
+      session,
+      topicKey,
+      body: {},
+    });
+
+    expect(subscriptionResponse.status).to.equal(201);
+    expect(subscriptionResponse.body.data.identifier).to.exist;
+    expect(subscriptionResponse.body.data.identifier.length).to.be.at.most(TOPIC_SUBSCRIPTION_IDENTIFIER_MAX_LENGTH);
+  });
+
+  it('should not rename an existing topic when subscribing with a different topic name', async () => {
+    const topicKey = `topic-${Date.now()}`;
+    await topicRepository.createTopic({
+      _environmentId: session.environment._id,
+      _organizationId: session.organization._id,
+      key: topicKey,
+      name: 'Original Topic Name',
+    });
+
+    const subscriptionResponse = await createSubscription({
+      session,
+      topicKey,
+      body: { topic: { name: 'Hijacked Topic Name' } },
+    });
+
+    expect(subscriptionResponse.status).to.equal(201);
+    const topic = await topicRepository.findTopicByKey(topicKey, session.organization._id, session.environment._id);
+    expect(topic?.name).to.equal('Original Topic Name');
+  });
+
+  it('should create a missing topic with the provided topic name', async () => {
+    const topicKey = `topic-${Date.now()}`;
+
+    const subscriptionResponse = await createSubscription({
+      session,
+      topicKey,
+      body: { topic: { name: 'New Topic Name' } },
+    });
+
+    expect(subscriptionResponse.status).to.equal(201);
+    const topic = await topicRepository.findTopicByKey(topicKey, session.organization._id, session.environment._id);
+    expect(topic?.name).to.equal('New Topic Name');
   });
 });
 

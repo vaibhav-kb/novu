@@ -1,4 +1,4 @@
-import type { InboxService } from '../api';
+import type { InboxService, SessionRefresher } from '../api';
 import type { NovuEventEmitter } from '../event-emitter';
 import type { NovuSocketOptions, SocketTypeOption } from '../types';
 import { SocketType } from '../types';
@@ -11,6 +11,10 @@ const PARTY_SOCKET_URLS = [
   PRODUCTION_SOCKET_URL,
   'wss://socket.novu-staging.co',
   'wss://socket-worker-local.cli-shortener.workers.dev',
+  'ws://127.0.0.1:8787',
+  'http://127.0.0.1:8787',
+  'ws://localhost:8787',
+  'http://localhost:8787',
 ];
 
 const URL_TRANSFORMATIONS: Record<string, string> = {
@@ -47,11 +51,13 @@ export function createSocket({
   socketOptions,
   inboxServiceInstance,
   eventEmitterInstance,
+  refreshSession,
 }: {
   socketUrl?: string;
   socketOptions?: NovuSocketOptions;
   inboxServiceInstance: InboxService;
   eventEmitterInstance: NovuEventEmitter;
+  refreshSession?: SessionRefresher;
 }): BaseSocketInterface {
   const transformedSocketUrl = transformSocketUrl(socketUrl);
   const { socketType: explicitSocketType, ...restSocketOptions } = socketOptions || {};
@@ -64,6 +70,7 @@ export function createSocket({
         socketOptions: restSocketOptions,
         inboxServiceInstance,
         eventEmitterInstance,
+        refreshSession,
       });
     case SocketType.SOCKET_IO:
     default:
@@ -72,6 +79,7 @@ export function createSocket({
         socketOptions: restSocketOptions,
         inboxServiceInstance,
         eventEmitterInstance,
+        refreshSession,
       });
   }
 }

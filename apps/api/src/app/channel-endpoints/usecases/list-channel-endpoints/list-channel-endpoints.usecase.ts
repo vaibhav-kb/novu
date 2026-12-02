@@ -1,9 +1,13 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
-import { InstrumentUsecase } from '@novu/application-generic';
-import type { EnforceEnvOrOrgIds } from '@novu/dal';
-import { ChannelEndpointDBModel, ChannelEndpointEntity, ChannelEndpointRepository } from '@novu/dal';
+import { decryptChannelEndpoint, InstrumentUsecase } from '@novu/application-generic';
+import {
+  ChannelEndpointDBModel,
+  ChannelEndpointEntity,
+  ChannelEndpointRepository,
+  type EnforceEnvOrOrgIds,
+  type FilterQuery,
+} from '@novu/dal';
 import { DirectionEnum } from '@novu/shared';
-import { FilterQuery } from 'mongoose';
 import { ListChannelEndpointsCommand } from './list-channel-endpoints.command';
 
 @Injectable()
@@ -11,6 +15,7 @@ export class ListChannelEndpoints {
   constructor(private readonly channelEndpointRepository: ChannelEndpointRepository) {}
 
   @InstrumentUsecase()
+  // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: existing cursor-filter assembly is outside this import change
   async execute(command: ListChannelEndpointsCommand) {
     if (command.before && command.after) {
       throw new BadRequestException('Cannot specify both "before" and "after" cursors at the same time.');
@@ -42,8 +47,13 @@ export class ListChannelEndpoints {
     }
 
     if (command.contextKeys !== undefined) {
-      const contextQuery = this.channelEndpointRepository.buildContextExactMatchQuery(command.contextKeys);
-      filter.contextKeys = contextQuery.contextKeys;
+      // Apply context filter under `$and` so it survives the cursor-pagination
+      // helper, which sets its own top-level `$or` and would otherwise drop
+      // the `$or` form returned for the empty/default-context case.
+      filter.$and = [
+        ...(filter.$and ?? []),
+        this.channelEndpointRepository.buildContextExactMatchQuery(command.contextKeys),
+      ];
     }
 
     let channelEndpoint: ChannelEndpointEntity | null = null;
@@ -94,8 +104,13 @@ export class ListChannelEndpoints {
       includeCursor: command.includeCursor,
     });
 
+    const decryptedData = (pagination.data as ChannelEndpointEntity[]).map((endpoint) => ({
+      ...endpoint,
+      endpoint: decryptChannelEndpoint(endpoint.type, endpoint.endpoint),
+    }));
+
     return {
-      data: pagination.data,
+      data: decryptedData,
       next: pagination.next,
       previous: pagination.previous,
       totalCount: pagination.totalCount,

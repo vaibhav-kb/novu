@@ -6,6 +6,7 @@ import {
   GetWorkflowUseCase,
   Instrument,
   InstrumentUsecase,
+  ResolveAgentInboundAddresses,
   SendWebhookMessage,
   StepResponseDto,
   UpsertStepDataCommand,
@@ -33,6 +34,10 @@ import {
   WebhookObjectTypeEnum,
   WorkflowCreationSourceEnum,
 } from '@novu/shared';
+import {
+  SyncAgentToEnvironment,
+  SyncAgentToEnvironmentCommand,
+} from '../../../agents/management/usecases/sync-agent-to-environment';
 import {
   LayoutSyncToEnvironmentCommand,
   LayoutSyncToEnvironmentUseCase,
@@ -63,11 +68,13 @@ export class SyncToEnvironmentUseCase {
     private preferencesRepository: PreferencesRepository,
     private upsertWorkflowUseCase: UpsertWorkflowUseCase,
     private layoutSyncToEnvironmentUseCase: LayoutSyncToEnvironmentUseCase,
+    private syncAgentToEnvironment: SyncAgentToEnvironment,
     private syncStepResolverToEnvironmentUsecase: SyncStepResolverToEnvironmentUsecase,
     private featureFlagsService: FeatureFlagsService,
     private moduleRef: ModuleRef,
     private notificationTemplateRepository: NotificationTemplateRepository,
     private environmentRepository: EnvironmentRepository,
+    private resolveAgentInboundAddresses: ResolveAgentInboundAddresses,
     @Optional()
     private sendWebhookMessage?: SendWebhookMessage
   ) {}
@@ -100,13 +107,14 @@ export class SyncToEnvironmentUseCase {
     const targetWorkflow = await this.findWorkflowInTargetEnvironment(command, externalId);
     const workflowDto = await this.buildRequestDto(sourceWorkflow, preferencesToClone, targetWorkflow);
 
-    const layoutsToSync: string[] = [];
+    // Steps sharing a layout must sync it once: concurrent syncs of the same layout race on create.
+    const layoutIds = new Set<string>();
     for (const step of workflowDto.steps) {
       if (step.type === StepTypeEnum.EMAIL && step.controlValues?.layoutId) {
-        const layoutId = step.controlValues?.layoutId as string;
-        layoutsToSync.push(layoutId);
+        layoutIds.add(step.controlValues.layoutId as string);
       }
     }
+    const layoutsToSync = [...layoutIds];
 
     const layoutsToSyncPromises = layoutsToSync.map((layoutId) =>
       this.layoutSyncToEnvironmentUseCase.execute(
@@ -123,6 +131,24 @@ export class SyncToEnvironmentUseCase {
       this.publishTranslationGroup(layoutId, LocalizationResourceEnum.LAYOUT, command)
     );
     await Promise.all(layoutsTranslationGroupsPromises);
+
+    if (workflowDto.agent?.identifier) {
+      await this.syncAgentToEnvironment.execute(
+        SyncAgentToEnvironmentCommand.create({
+          agentIdentifier: workflowDto.agent.identifier,
+          environmentId: command.user.environmentId,
+          targetEnvironmentId: command.targetEnvironmentId,
+          organizationId: command.user.organizationId,
+          userId: command.user._id,
+        })
+      );
+
+      await this.resolveAgentInboundAddresses.validateWorkflowAgentConfig({
+        agent: workflowDto.agent,
+        environmentId: command.targetEnvironmentId,
+        organizationId: command.user.organizationId,
+      });
+    }
 
     const upsertedWorkflow = await this.upsertWorkflowUseCase.execute(
       UpsertWorkflowCommand.create({
@@ -151,7 +177,9 @@ export class SyncToEnvironmentUseCase {
         eventType: WebhookEventEnum.WORKFLOW_PUBLISHED,
         objectType: WebhookObjectTypeEnum.WORKFLOW,
         payload: {
+          // biome-ignore lint/plugin: webhook payloads carry the workflow DTO as a loose JSON object
           object: upsertedWorkflow as unknown as Record<string, unknown>,
+          // biome-ignore lint/plugin: webhook payloads carry the workflow DTO as a loose JSON object
           previousObject: sourceWorkflow as unknown as Record<string, unknown>,
         },
         organizationId: command.user.organizationId,
@@ -284,6 +312,7 @@ export class SyncToEnvironmentUseCase {
       description: sourceWorkflow.description,
       __source: WorkflowCreationSourceEnum.DASHBOARD,
       severity: sourceWorkflow.severity,
+      agent: sourceWorkflow.agent ?? null,
       steps: await this.mapStepsToCreateOrUpdateDto(sourceWorkflow.steps),
       preferences: this.mapPreferences(preferences),
     };
@@ -305,6 +334,7 @@ export class SyncToEnvironmentUseCase {
       tags: sourceWorkflow.tags,
       description: sourceWorkflow.description,
       severity: sourceWorkflow.severity,
+      agent: sourceWorkflow.agent ?? null,
       steps: await this.mapStepsToCreateOrUpdateDto(sourceWorkflow.steps, existingTargetEnvWorkflow?.steps),
       preferences: this.mapPreferences(preferencesToClone),
     };
@@ -332,6 +362,8 @@ export class SyncToEnvironmentUseCase {
       name: sourceStep.name ?? '',
       type: sourceStep.type,
       controlValues: sourceStep.controls?.values ?? {},
+      providerOverrides: sourceStep.providerOverrides ?? null,
+      integrationOverrides: sourceStep.integrationOverrides ?? null,
     };
   }
 

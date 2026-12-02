@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -18,8 +19,20 @@ import {
 } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
 import { ApiExcludeController } from '@nestjs/swagger';
-import { MessageActionStatusEnum, PreferenceLevelEnum, UserSessionData } from '@novu/shared';
+import { IntegrationRepository } from '@novu/dal';
+import {
+  ChatProviderIdEnum,
+  ConnectionMode,
+  MessageActionStatusEnum,
+  PreferenceLevelEnum,
+  UserSessionData,
+} from '@novu/shared';
+import type { Request } from 'express';
 import { ListChannelConnectionsQueryDto } from '../channel-connections/dtos/list-channel-connections-query.dto';
+import {
+  canCallerManageChannelConnection,
+  hasSharedConnectionsScope,
+} from '../channel-connections/usecases/channel-connection.utils';
 import { DeleteChannelConnectionCommand } from '../channel-connections/usecases/delete-channel-connection/delete-channel-connection.command';
 import { DeleteChannelConnection } from '../channel-connections/usecases/delete-channel-connection/delete-channel-connection.usecase';
 import { GetChannelConnectionCommand } from '../channel-connections/usecases/get-channel-connection/get-channel-connection.command';
@@ -37,6 +50,7 @@ import { TriggerEventResponseDto } from '../events/dtos/trigger-event-response.d
 import { GenerateChatOAuthUrlResponseDto } from '../integrations/dtos/generate-chat-oauth-url-response.dto';
 import { GenerateConnectOauthUrlRequestDto } from '../integrations/dtos/generate-connect-oauth-url-request.dto';
 import { GenerateLinkUserOauthUrlRequestDto } from '../integrations/dtos/generate-link-user-oauth-url-request.dto';
+import { LinkChannelEndpointResponseDto } from '../integrations/dtos/link-channel-endpoint-response.dto';
 import { GenerateConnectOauthUrlCommand } from '../integrations/usecases/generate-chat-oath-url/generate-connect-oauth-url.command';
 import { GenerateConnectOauthUrl } from '../integrations/usecases/generate-chat-oath-url/generate-connect-oauth-url.usecase';
 import { GenerateLinkUserOauthUrlCommand } from '../integrations/usecases/generate-chat-oath-url/generate-link-user-oauth-url.command';
@@ -46,12 +60,17 @@ import { ApiCommonResponses } from '../shared/framework/response.decorator';
 import { KeylessAccessible } from '../shared/framework/swagger/keyless.security';
 import { SubscriberSession } from '../shared/framework/user.decorator';
 import { RequestWithReqId } from '../shared/middleware/request-id.middleware';
+import { SubscriberTokensRequirement } from '../shared/services/subscriber-tokens-requirement.service';
+import { getClientIp } from '../shared/utils/client-ip';
 import {
   GetSubscriberGlobalPreference,
   GetSubscriberGlobalPreferenceCommand,
 } from '../subscribers/usecases/get-subscriber-global-preference';
+import { IssueTelegramSubscriberLinkCommand } from '../telegram-linking/issue-telegram-subscriber-link/issue-telegram-subscriber-link.command';
+import { IssueTelegramSubscriberLink } from '../telegram-linking/issue-telegram-subscriber-link/issue-telegram-subscriber-link.usecase';
 import { ActionTypeRequestDto } from './dtos/action-type-request.dto';
 import { BulkUpdatePreferencesRequestDto } from './dtos/bulk-update-preferences-request.dto';
+import { GetChannelConnectionQueryDto } from './dtos/get-channel-connection-query.dto';
 import { GetNotificationsCountRequestDto } from './dtos/get-notifications-count-request.dto';
 import { GetNotificationsCountResponseDto } from './dtos/get-notifications-count-response.dto';
 import { GetNotificationsRequestDto } from './dtos/get-notifications-request.dto';
@@ -66,6 +85,7 @@ import { InboxListChannelEndpointsResponseDto } from './dtos/inbox-channel-endpo
 import { mapChannelConnectionToInboxDto, mapChannelEndpointToInboxDto } from './dtos/inbox-dto.mapper';
 import { InboxNotificationDto } from './dtos/inbox-notification.dto';
 import { InboxTriggerEventRequestDto } from './dtos/inbox-trigger-event-request.dto';
+import { InboxLinkChannelEndpointRequestDto } from './dtos/link-channel-endpoint-request.dto';
 import { MarkNotificationsAsSeenRequestDto } from './dtos/mark-notifications-as-seen-request.dto';
 import { SnoozeNotificationRequestDto } from './dtos/snooze-notification-request.dto';
 import { SubscriberSessionRequestDto } from './dtos/subscriber-session-request.dto';
@@ -103,6 +123,11 @@ import { UpdateNotificationActionCommand } from './usecases/update-notification-
 import { UpdateNotificationAction } from './usecases/update-notification-action/update-notification-action.usecase';
 import { UpdatePreferencesCommand } from './usecases/update-preferences/update-preferences.command';
 import { UpdatePreferences } from './usecases/update-preferences/update-preferences.usecase';
+import { sessionConnectContext } from './utils/session-connect-context';
+import {
+  stripHiddenChannelsFromInboxPreference,
+  stripHiddenPreferenceChannels,
+} from './utils/strip-hidden-preference-channels';
 import type { InboxPreference } from './utils/types';
 
 @ApiCommonResponses()
@@ -134,19 +159,26 @@ export class InboxController {
     private getChannelEndpointUsecase: GetChannelEndpoint,
     private deleteChannelEndpointUsecase: DeleteChannelEndpoint,
     private generateConnectOauthUrlUsecase: GenerateConnectOauthUrl,
-    private generateLinkUserOauthUrlUsecase: GenerateLinkUserOauthUrl
+    private generateLinkUserOauthUrlUsecase: GenerateLinkUserOauthUrl,
+    private issueTelegramSubscriberLinkUsecase: IssueTelegramSubscriberLink,
+    private integrationRepository: IntegrationRepository,
+    private subscriberTokensRequirement: SubscriberTokensRequirement
   ) {}
 
   @KeylessAccessible()
   @Post('/session')
   async sessionInitialize(
     @Body() body: SubscriberSessionRequestDto,
-    @Headers('origin') origin: string
+    @Headers('origin') origin: string,
+    @Headers('novu-client-version') clientVersion: string,
+    @Req() request: Request
   ): Promise<SubscriberSessionResponseDto> {
     return await this.initializeSessionUsecase.execute(
       SessionCommand.create({
         requestData: body,
         origin,
+        clientIp: getClientIp(request),
+        clientVersion,
       })
     );
   }
@@ -163,6 +195,7 @@ export class InboxController {
         subscriberId: subscriberSession.subscriberId,
         environmentId: subscriberSession._environmentId,
         contextKeys: subscriberSession.contextKeys,
+        subscriber: subscriberSession,
         limit: query.limit,
         offset: query.offset,
         after: query.after,
@@ -192,6 +225,7 @@ export class InboxController {
         environmentId: subscriberSession._environmentId,
         contextKeys: subscriberSession.contextKeys,
         filters: query.filters,
+        subscriber: subscriberSession,
       })
     );
 
@@ -234,6 +268,7 @@ export class InboxController {
     return {
       level: PreferenceLevelEnum.GLOBAL,
       ...globalPreference.preference,
+      channels: stripHiddenPreferenceChannels(globalPreference.preference.channels),
     };
   }
 
@@ -409,7 +444,7 @@ export class InboxController {
     @SubscriberSession() subscriberSession: SubscriberSession,
     @Body() body: UpdatePreferencesRequestDto
   ): Promise<InboxPreference> {
-    return await this.updatePreferencesUsecase.execute(
+    const preference = await this.updatePreferencesUsecase.execute(
       UpdatePreferencesCommand.create({
         organizationId: subscriberSession._organizationId,
         subscriberId: subscriberSession.subscriberId,
@@ -425,6 +460,8 @@ export class InboxController {
         includeInactiveChannels: false,
       })
     );
+
+    return stripHiddenChannelsFromInboxPreference(preference);
   }
 
   /**
@@ -437,7 +474,7 @@ export class InboxController {
     @SubscriberSession() subscriberSession: SubscriberSession,
     @Body() body: BulkUpdatePreferencesRequestDto
   ): Promise<InboxPreference[]> {
-    return await this.bulkUpdatePreferencesUsecase.execute(
+    const preferences = await this.bulkUpdatePreferencesUsecase.execute(
       BulkUpdatePreferencesCommand.create({
         organizationId: subscriberSession._organizationId,
         subscriberId: subscriberSession.subscriberId,
@@ -446,6 +483,8 @@ export class InboxController {
         preferences: body.preferences,
       })
     );
+
+    return preferences.map(stripHiddenChannelsFromInboxPreference);
   }
 
   @UseGuards(AuthGuard('subscriberJwt'))
@@ -455,7 +494,7 @@ export class InboxController {
     @Param('workflowIdOrIdentifier') workflowIdOrIdentifier: string,
     @Body() body: UpdatePreferencesRequestDto
   ): Promise<InboxPreference> {
-    return await this.updatePreferencesUsecase.execute(
+    const preference = await this.updatePreferencesUsecase.execute(
       UpdatePreferencesCommand.create({
         organizationId: subscriberSession._organizationId,
         subscriberId: subscriberSession.subscriberId,
@@ -476,6 +515,8 @@ export class InboxController {
         includeInactiveChannels: false,
       })
     );
+
+    return stripHiddenChannelsFromInboxPreference(preference);
   }
 
   @UseGuards(AuthGuard('subscriberJwt'))
@@ -487,7 +528,7 @@ export class InboxController {
     @Param('workflowIdOrIdentifier') workflowIdOrIdentifier: string,
     @Body() body: UpdatePreferencesRequestDto
   ): Promise<InboxPreference> {
-    return await this.updatePreferencesUsecase.execute(
+    const preference = await this.updatePreferencesUsecase.execute(
       UpdatePreferencesCommand.create({
         organizationId: subscriberSession._organizationId,
         subscriberId: subscriberSession.subscriberId,
@@ -509,6 +550,8 @@ export class InboxController {
         includeInactiveChannels: false,
       })
     );
+
+    return stripHiddenChannelsFromInboxPreference(preference);
   }
 
   @UseGuards(AuthGuard('subscriberJwt'))
@@ -677,13 +720,14 @@ export class InboxController {
           organizationId: subscriberSession._organizationId,
         } as UserSessionData,
         subscriberId: subscriberSession.subscriberId,
+        connectionMode: query.connectionMode,
         limit: query.limit || 10,
         after: query.after,
         before: query.before,
         orderDirection: query.orderDirection,
         orderBy: query.orderBy || 'createdAt',
         includeCursor: query.includeCursor,
-        contextKeys: query.contextKeys,
+        contextKeys: subscriberSession.contextKeys,
         channel: query.channel,
         providerId: query.providerId,
         integrationIdentifier: query.integrationIdentifier,
@@ -701,19 +745,14 @@ export class InboxController {
   @Get('/channel-connections/:identifier')
   async getChannelConnection(
     @SubscriberSession() subscriberSession: SubscriberSession,
-    @Param('identifier') identifier: string
+    @Param('identifier') identifier: string,
+    @Query() query: GetChannelConnectionQueryDto
   ): Promise<InboxChannelConnectionResponseDto> {
-    const channelConnection = await this.getChannelConnectionUsecase.execute(
-      GetChannelConnectionCommand.create({
-        environmentId: subscriberSession._environmentId,
-        organizationId: subscriberSession._organizationId,
-        identifier,
-      })
+    const channelConnection = await this.loadChannelConnectionForSubscriber(
+      subscriberSession,
+      identifier,
+      query.connectionMode
     );
-
-    if (channelConnection.subscriberId && channelConnection.subscriberId !== subscriberSession.subscriberId) {
-      throw new NotFoundException(`Channel connection not found: ${identifier}`);
-    }
 
     return mapChannelConnectionToInboxDto(channelConnection);
   }
@@ -725,15 +764,19 @@ export class InboxController {
     @SubscriberSession() subscriberSession: SubscriberSession,
     @Param('identifier') identifier: string
   ): Promise<void> {
-    const channelConnection = await this.getChannelConnectionUsecase.execute(
-      GetChannelConnectionCommand.create({
-        environmentId: subscriberSession._environmentId,
-        organizationId: subscriberSession._organizationId,
-        identifier,
-      })
-    );
+    const channelConnection = await this.loadChannelConnectionForSubscriber(subscriberSession, identifier);
 
-    if (channelConnection.subscriberId && channelConnection.subscriberId !== subscriberSession.subscriberId) {
+    /*
+     * The lookup also matches shared connections. Only let the caller delete one they own:
+     * their own, or a shared one scoped to their exact, non-empty context. Environment-wide
+     * shared connections are managed by tenant admins through the INTEGRATION_WRITE API.
+     */
+    const canDelete = canCallerManageChannelConnection(channelConnection, {
+      subscriberId: subscriberSession.subscriberId,
+      contextKeys: subscriberSession.contextKeys ?? [],
+    });
+
+    if (!canDelete) {
       throw new NotFoundException(`Channel connection not found: ${identifier}`);
     }
 
@@ -742,8 +785,49 @@ export class InboxController {
         environmentId: subscriberSession._environmentId,
         organizationId: subscriberSession._organizationId,
         identifier,
+        channelConnectionId: channelConnection._id,
+        canManageSharedConnections: await this.canManageSharedConnections(subscriberSession),
       })
     );
+  }
+
+  /**
+   * A browser session may create, replace or delete a shared (subscriber-less) connection when its
+   * login token carried `channels:shared`, or when the environment does not require tokens.
+   */
+  private async canManageSharedConnections(session: SubscriberSession): Promise<boolean> {
+    if (hasSharedConnectionsScope(session)) {
+      return true;
+    }
+
+    return !(await this.subscriberTokensRequirement.isRequired({
+      organizationId: session._organizationId,
+      environmentId: session._environmentId,
+    }));
+  }
+
+  private async loadChannelConnectionForSubscriber(
+    subscriberSession: SubscriberSession,
+    identifier: string,
+    connectionMode?: ConnectionMode
+  ) {
+    try {
+      return await this.getChannelConnectionUsecase.execute(
+        GetChannelConnectionCommand.create({
+          environmentId: subscriberSession._environmentId,
+          organizationId: subscriberSession._organizationId,
+          identifier,
+          subscriberId: subscriberSession.subscriberId,
+          contextKeys: subscriberSession.contextKeys,
+          connectionMode,
+        })
+      );
+    } catch (error) {
+      if (error instanceof NotFoundException) {
+        throw new NotFoundException(`Channel connection not found: ${identifier}`);
+      }
+      throw error;
+    }
   }
 
   @UseGuards(AuthGuard('subscriberJwt'))
@@ -765,7 +849,7 @@ export class InboxController {
         orderDirection: query.orderDirection,
         orderBy: query.orderBy || 'createdAt',
         includeCursor: query.includeCursor,
-        contextKeys: query.contextKeys,
+        contextKeys: subscriberSession.contextKeys,
         channel: query.channel,
         providerId: query.providerId,
         integrationIdentifier: query.integrationIdentifier,
@@ -787,16 +871,21 @@ export class InboxController {
     @SubscriberSession() subscriberSession: SubscriberSession,
     @Param('identifier') identifier: string
   ): Promise<void> {
-    const channelEndpoint = await this.getChannelEndpointUsecase.execute(
-      GetChannelEndpointCommand.create({
-        environmentId: subscriberSession._environmentId,
-        organizationId: subscriberSession._organizationId,
-        identifier,
-      })
-    );
-
-    if (channelEndpoint.subscriberId && channelEndpoint.subscriberId !== subscriberSession.subscriberId) {
-      throw new NotFoundException(`Channel endpoint not found: ${identifier}`);
+    try {
+      await this.getChannelEndpointUsecase.execute(
+        GetChannelEndpointCommand.create({
+          environmentId: subscriberSession._environmentId,
+          organizationId: subscriberSession._organizationId,
+          identifier,
+          subscriberId: subscriberSession.subscriberId,
+          contextKeys: subscriberSession.contextKeys,
+        })
+      );
+    } catch (error) {
+      if (error instanceof NotFoundException) {
+        throw new NotFoundException(`Channel endpoint not found: ${identifier}`);
+      }
+      throw error;
     }
 
     await this.deleteChannelEndpointUsecase.execute(
@@ -821,10 +910,11 @@ export class InboxController {
         subscriberId: subscriberSession.subscriberId,
         integrationIdentifier: body.integrationIdentifier,
         connectionIdentifier: body.connectionIdentifier,
-        context: body.context,
+        ...sessionConnectContext(subscriberSession, body),
         scope: body.scope,
         connectionMode: body.connectionMode,
         autoLinkUser: body.autoLinkUser,
+        canManageSharedConnections: await this.canManageSharedConnections(subscriberSession),
       })
     );
 
@@ -844,11 +934,67 @@ export class InboxController {
         subscriberId: subscriberSession.subscriberId,
         integrationIdentifier: body.integrationIdentifier,
         connectionIdentifier: body.connectionIdentifier,
-        context: body.context,
+        ...sessionConnectContext(subscriberSession, body),
         userScope: body.userScope,
       })
     );
 
     return { url };
+  }
+
+  /**
+   * Subscriber-JWT twin of `POST /v1/integrations/channel-endpoints/link`.
+   * Returns a provider-specific URL the subscriber opens to link their chat
+   * identity. The subscriber is resolved from the session token. Context follows
+   * the same trust model as inbox OAuth connect/link-user. Telegram returns a
+   * `t.me` deep link.
+   */
+  @UseGuards(AuthGuard('subscriberJwt'))
+  @Post('/channel-endpoints/link')
+  @HttpCode(HttpStatus.OK)
+  async linkChannelEndpoint(
+    @SubscriberSession() subscriberSession: SubscriberSession,
+    @Body() body: InboxLinkChannelEndpointRequestDto
+  ): Promise<LinkChannelEndpointResponseDto> {
+    const integration = await this.integrationRepository.findOne(
+      {
+        identifier: body.integrationIdentifier,
+        _environmentId: subscriberSession._environmentId,
+        _organizationId: subscriberSession._organizationId,
+      },
+      '_id providerId'
+    );
+
+    if (!integration) {
+      throw new NotFoundException(`Integration ${body.integrationIdentifier} not found`);
+    }
+
+    const providerId = integration.providerId as ChatProviderIdEnum;
+
+    switch (providerId) {
+      case ChatProviderIdEnum.Telegram: {
+        const result = await this.issueTelegramSubscriberLinkUsecase.execute(
+          IssueTelegramSubscriberLinkCommand.create({
+            environmentId: subscriberSession._environmentId,
+            organizationId: subscriberSession._organizationId,
+            integrationIdentifier: body.integrationIdentifier,
+            subscriberId: subscriberSession.subscriberId,
+            ...sessionConnectContext(subscriberSession, body),
+          })
+        );
+
+        return {
+          url: result.deepLinkUrl,
+          providerMetadata: {
+            botUsername: result.botUsername,
+            expiresAt: result.expiresAt,
+          },
+        };
+      }
+      default:
+        throw new BadRequestException(
+          `Provider "${providerId}" does not support subscriber chat linking via this endpoint.`
+        );
+    }
   }
 }

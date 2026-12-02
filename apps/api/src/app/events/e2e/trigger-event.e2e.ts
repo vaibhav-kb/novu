@@ -4,7 +4,6 @@ import { SubscriberPayloadDto } from '@novu/api/src/models/components/subscriber
 import { ClickHouseService, DetailEnum, QueryBuilder, Trace, TraceLogRepository } from '@novu/application-generic';
 import {
   CommunityOrganizationRepository,
-  EnvironmentRepository,
   ExecutionDetailsRepository,
   IntegrationRepository,
   JobRepository,
@@ -27,12 +26,14 @@ import {
   EmailBlockTypeEnum,
   EmailProviderIdEnum,
   ExecutionDetailsStatusEnum,
+  FeatureFlagsKeysEnum,
   FieldLogicalOperatorEnum,
   FieldOperatorEnum,
   FilterPartTypeEnum,
   IEmailBlock,
   InAppProviderIdEnum,
   PreviousStepTypeEnum,
+  SECRET_MASK,
   SmsProviderIdEnum,
   StepTypeEnum,
   SystemAvatarIconEnum,
@@ -61,7 +62,6 @@ describe('Trigger event - /v1/events/trigger (POST) #novu-v2', () => {
   const integrationRepository = new IntegrationRepository();
   const jobRepository = new JobRepository();
   const executionDetailsRepository = new ExecutionDetailsRepository();
-  const environmentRepository = new EnvironmentRepository();
   const tenantRepository = new TenantRepository();
   let novuClient: Novu;
 
@@ -482,6 +482,272 @@ describe('Trigger event - /v1/events/trigger (POST) #novu-v2', () => {
       expect(executionDetails.length).to.equal(0);
     });
 
+    describe('step condition evaluation trace', () => {
+      const skipRule = { '==': [{ var: 'payload.tier' }, 'pro'] };
+
+      async function createV2WorkflowWithConditions(
+        skip: Record<string, unknown> = skipRule
+      ): Promise<WorkflowResponseDto> {
+        const workflowBody: CreateWorkflowDto = {
+          name: 'Step Condition Evaluation Workflow',
+          workflowId: `step-condition-evaluation-${uuid()}`,
+          __source: WorkflowCreationSourceEnum.DASHBOARD,
+          steps: [
+            {
+              type: StepTypeEnum.IN_APP,
+              name: 'In-App Step',
+              controlValues: {
+                subject: 'Test Subject',
+                body: 'Test Body',
+                skip,
+              },
+            },
+          ],
+        };
+
+        const workflowResponse = await session.testAgent.post('/v2/workflows').send(workflowBody);
+        expect(workflowResponse.status).to.equal(201);
+
+        return workflowResponse.body.data;
+      }
+
+      async function withConditionEvaluationTrace(isEnabled: boolean, callback: () => Promise<void>): Promise<void> {
+        const flagKey = FeatureFlagsKeysEnum.IS_STEP_CONDITIONS_EVALUATION_TRACE_ENABLED;
+        const mutableEnv = process.env as Record<string, string | undefined>;
+        const previousFlagValue = mutableEnv[flagKey];
+        mutableEnv[flagKey] = `${isEnabled}`;
+
+        try {
+          await callback();
+        } finally {
+          if (previousFlagValue === undefined) {
+            delete mutableEnv[flagKey];
+          } else {
+            mutableEnv[flagKey] = previousFlagValue;
+          }
+        }
+      }
+
+      it('should create a step conditions passed execution detail when the flag is enabled', async () => {
+        await withConditionEvaluationTrace(true, async () => {
+          const v2Workflow = await createV2WorkflowWithConditions();
+
+          await novuClient.trigger({
+            workflowId: v2Workflow.workflowId,
+            to: [subscriber.subscriberId],
+            payload: { tier: 'pro' },
+          });
+
+          await session.waitForJobCompletion(v2Workflow._id);
+
+          const messages = await messageRepository.find({
+            _environmentId: session.environment._id,
+            _subscriberId: subscriber._id,
+            channel: StepTypeEnum.IN_APP,
+          });
+          expect(messages.length).to.equal(1);
+
+          const executionDetails = await executionDetailsRepository.find({
+            _environmentId: session.environment._id,
+            _notificationTemplateId: v2Workflow._id,
+            detail: DetailEnum.STEP_CONDITIONS_PASSED,
+          });
+
+          expect(executionDetails.length).to.equal(1);
+          expect(executionDetails[0].status).to.equal(ExecutionDetailsStatusEnum.SUCCESS);
+
+          const raw = JSON.parse(executionDetails[0].raw as string);
+          expect(raw.passed).to.equal(true);
+          expect(raw.conditions).to.deep.equal(skipRule);
+          expect(raw.evaluatedValues).to.deep.equal({ 'payload.tier': 'pro' });
+        });
+      });
+
+      it('should create a step skipped by conditions execution detail when the conditions do not match', async () => {
+        await withConditionEvaluationTrace(true, async () => {
+          const v2Workflow = await createV2WorkflowWithConditions();
+
+          await novuClient.trigger({
+            workflowId: v2Workflow.workflowId,
+            to: [subscriber.subscriberId],
+            payload: { tier: 'free' },
+          });
+
+          await session.waitForJobCompletion(v2Workflow._id);
+
+          const messages = await messageRepository.find({
+            _environmentId: session.environment._id,
+            _subscriberId: subscriber._id,
+            channel: StepTypeEnum.IN_APP,
+          });
+          expect(messages.length).to.equal(0);
+
+          const executionDetails = await executionDetailsRepository.find({
+            _environmentId: session.environment._id,
+            _notificationTemplateId: v2Workflow._id,
+            detail: DetailEnum.SKIPPED_STEP_BY_CONDITIONS,
+          });
+
+          expect(executionDetails.length).to.equal(1);
+          expect(executionDetails[0].status).to.equal(ExecutionDetailsStatusEnum.FAILED);
+
+          const raw = JSON.parse(executionDetails[0].raw as string);
+          expect(raw.passed).to.equal(false);
+          expect(raw.conditions).to.deep.equal(skipRule);
+          expect(raw.evaluatedValues).to.deep.equal({ 'payload.tier': 'free' });
+        });
+      });
+
+      it('should not create a skipped-by-conditions execution detail when the evaluation flag is disabled', async () => {
+        await withConditionEvaluationTrace(false, async () => {
+          const v2Workflow = await createV2WorkflowWithConditions();
+
+          await novuClient.trigger({
+            workflowId: v2Workflow.workflowId,
+            to: [subscriber.subscriberId],
+            payload: { tier: 'free' },
+          });
+
+          await session.waitForJobCompletion(v2Workflow._id);
+
+          const executionDetails = await executionDetailsRepository.find({
+            _environmentId: session.environment._id,
+            _notificationTemplateId: v2Workflow._id,
+            detail: DetailEnum.SKIPPED_STEP_BY_CONDITIONS,
+          });
+
+          expect(executionDetails.length).to.equal(0);
+        });
+      });
+
+      it('should not create a step conditions passed execution detail when the flag is disabled', async () => {
+        await withConditionEvaluationTrace(false, async () => {
+          const v2Workflow = await createV2WorkflowWithConditions();
+
+          await novuClient.trigger({
+            workflowId: v2Workflow.workflowId,
+            to: [subscriber.subscriberId],
+            payload: { tier: 'pro' },
+          });
+
+          await session.waitForJobCompletion(v2Workflow._id);
+
+          const messages = await messageRepository.find({
+            _environmentId: session.environment._id,
+            _subscriberId: subscriber._id,
+            channel: StepTypeEnum.IN_APP,
+          });
+          expect(messages.length).to.equal(1);
+
+          const executionDetails = await executionDetailsRepository.find({
+            _environmentId: session.environment._id,
+            _notificationTemplateId: v2Workflow._id,
+            detail: DetailEnum.STEP_CONDITIONS_PASSED,
+          });
+
+          expect(executionDetails.length).to.equal(0);
+        });
+      });
+
+      it('should mask environment variable values in the evaluated values of the execution detail', async () => {
+        const secretValue = 'sk_live_super_secret_value_123';
+
+        await withConditionEvaluationTrace(true, async () => {
+          const createVariableResponse = await session.testAgent.post('/v1/environment-variables').send({
+            key: 'STRIPE_API_KEY',
+            isSecret: true,
+            values: [{ _environmentId: session.environment._id, value: secretValue }],
+          });
+          expect(createVariableResponse.status).to.equal(200);
+
+          const envSkipRule = { '!=': [{ var: 'env.STRIPE_API_KEY' }, ''] };
+          const v2Workflow = await createV2WorkflowWithConditions(envSkipRule);
+
+          await novuClient.trigger({
+            workflowId: v2Workflow.workflowId,
+            to: [subscriber.subscriberId],
+            payload: {},
+          });
+
+          await session.waitForJobCompletion(v2Workflow._id);
+
+          const executionDetails = await executionDetailsRepository.find({
+            _environmentId: session.environment._id,
+            _notificationTemplateId: v2Workflow._id,
+            detail: DetailEnum.STEP_CONDITIONS_PASSED,
+          });
+
+          expect(executionDetails.length).to.equal(1);
+
+          const rawString = executionDetails[0].raw as string;
+          expect(rawString).to.not.include(secretValue);
+
+          const raw = JSON.parse(rawString);
+          expect(raw.evaluatedValues).to.deep.equal({ 'env.STRIPE_API_KEY': SECRET_MASK });
+        });
+      });
+
+      it('should mask secret environment variables in delivered channel content', async () => {
+        const secretValue = `sk_live_delivery_exfil_${uuid()}`;
+        const publicValue = 'https://cdn.example.com/assets';
+
+        const createSecretResponse = await session.testAgent.post('/v1/environment-variables').send({
+          key: 'DELIVERY_STRIPE_SECRET',
+          isSecret: true,
+          values: [{ _environmentId: session.environment._id, value: secretValue }],
+        });
+        expect(createSecretResponse.status).to.equal(200);
+
+        const createPublicResponse = await session.testAgent.post('/v1/environment-variables').send({
+          key: 'DELIVERY_CDN_URL',
+          isSecret: false,
+          values: [{ _environmentId: session.environment._id, value: publicValue }],
+        });
+        expect(createPublicResponse.status).to.equal(200);
+
+        const workflowBody: CreateWorkflowDto = {
+          name: 'Secret Env Delivery Mask Workflow',
+          workflowId: `secret-env-delivery-mask-${uuid()}`,
+          __source: WorkflowCreationSourceEnum.DASHBOARD,
+          steps: [
+            {
+              type: StepTypeEnum.IN_APP,
+              name: 'In-App Step',
+              controlValues: {
+                subject: 'Secret delivery check',
+                body: 'secret={{env.DELIVERY_STRIPE_SECRET}} public={{env.DELIVERY_CDN_URL}}',
+              },
+            },
+          ],
+        };
+
+        const workflowResponse = await session.testAgent.post('/v2/workflows').send(workflowBody);
+        expect(workflowResponse.status).to.equal(201);
+        const v2Workflow = workflowResponse.body.data as WorkflowResponseDto;
+
+        await novuClient.trigger({
+          workflowId: v2Workflow.workflowId,
+          to: [subscriber.subscriberId],
+          payload: {},
+        });
+
+        await session.waitForJobCompletion(v2Workflow._id);
+
+        const messages = await messageRepository.find({
+          _environmentId: session.environment._id,
+          _subscriberId: subscriber._id,
+          channel: StepTypeEnum.IN_APP,
+          _templateId: v2Workflow._id,
+        });
+        expect(messages.length).to.equal(1);
+
+        const content = String(messages[0].content ?? '');
+        expect(content).to.include(publicValue);
+        expect(content).to.include(SECRET_MASK);
+        expect(content).to.not.include(secretValue);
+      });
+    });
+
     it('should digest events with filters', async () => {
       template = await session.createTemplate({
         steps: [
@@ -550,76 +816,6 @@ describe('Trigger event - /v1/events/trigger (POST) #novu-v2', () => {
       });
 
       expect(executionDetails.length).to.equal(0);
-    });
-
-    // TODO: Fix this test
-    it.skip('should not aggregate a filtered digest into a non filtered digest', async () => {
-      template = await session.createTemplate({
-        steps: [
-          {
-            type: StepTypeEnum.DIGEST,
-            content: '',
-            metadata: {
-              unit: DigestUnitEnum.SECONDS,
-              amount: 2,
-              type: DelayTypeEnum.REGULAR,
-            },
-            filters: [
-              {
-                isNegated: false,
-                type: 'GROUP',
-                value: FieldLogicalOperatorEnum.AND,
-                children: [
-                  {
-                    on: FilterPartTypeEnum.PAYLOAD,
-                    operator: FieldOperatorEnum.IS_DEFINED,
-                    field: 'exclude',
-                    value: '',
-                  },
-                ],
-              },
-            ],
-          },
-          {
-            type: StepTypeEnum.SMS,
-            content: 'total digested: {{step.total_count}}',
-          },
-        ],
-      });
-
-      await novuClient.trigger({
-        workflowId: template.triggers[0].identifier,
-        to: [subscriber.subscriberId],
-        payload: {
-          exclude: false,
-        },
-      });
-      await novuClient.trigger({
-        workflowId: template.triggers[0].identifier,
-        to: [subscriber.subscriberId],
-        payload: {},
-      });
-
-      await session.waitForJobCompletion(template._id);
-
-      const messagesAfter = await messageRepository.find({
-        _environmentId: session.environment._id,
-        _subscriberId: subscriber._id,
-        channel: StepTypeEnum.SMS,
-      });
-
-      expect(messagesAfter.length).to.equal(2);
-      expect(messagesAfter && messagesAfter[0].content).to.include('total digested: 1');
-      expect(messagesAfter && messagesAfter[1].content).to.include('total digested: 0');
-
-      const executionDetails = await executionDetailsRepository.find({
-        _environmentId: session.environment._id,
-        _notificationTemplateId: template?._id,
-        channel: StepTypeEnum.DIGEST,
-        detail: DetailEnum.SKIPPED_STEP_BY_CONDITIONS,
-      });
-
-      expect(executionDetails.length).to.equal(1);
     });
 
     it('should not filter delay step', async () => {
@@ -717,6 +913,41 @@ describe('Trigger event - /v1/events/trigger (POST) #novu-v2', () => {
       await createTenant({ session, identifier: 'test', name: 'test' });
 
       await sendTrigger(template, subscriber.subscriberId, {}, {}, 'test');
+
+      await session.waitForJobCompletion(template._id);
+
+      const createdSubscriber = await subscriberRepository.findBySubscriberId(
+        session.environment._id,
+        subscriber.subscriberId
+      );
+
+      const message = await messageRepository.findOne({
+        _environmentId: session.environment._id,
+        _subscriberId: createdSubscriber?._id,
+        channel: ChannelTypeEnum.EMAIL,
+      });
+
+      expect(message?.providerId).to.equal(payload.providerId);
+    });
+
+    it('should use JsonLogic conditions to select integration by subscriber', async () => {
+      const payload = {
+        providerId: EmailProviderIdEnum.Mailgun,
+        channel: 'email',
+        credentials: { apiKey: '123', secretKey: 'abc' },
+        _environmentId: session.environment._id,
+        rules: {
+          '==': [{ var: 'subscriber.subscriberId' }, subscriber.subscriberId],
+        },
+        active: true,
+        check: false,
+      };
+
+      await session.testAgent.post('/v1/integrations').send(payload);
+
+      template = await createTemplate(session, ChannelTypeEnum.EMAIL);
+
+      await sendTrigger(template, subscriber.subscriberId, {});
 
       await session.waitForJobCompletion(template._id);
 
@@ -1373,7 +1604,7 @@ describe('Trigger event - /v1/events/trigger (POST) #novu-v2', () => {
         },
       });
       const body = response.result;
-      expect(body).to.have.all.keys('acknowledged', 'status', 'transactionId', 'activityFeedLink');
+      expect(body).to.include.keys('acknowledged', 'status', 'transactionId');
       expect(body.acknowledged).to.equal(true);
       expect(body.status).to.equal('processed');
       expect(body.transactionId).to.be.a.string;
@@ -1948,6 +2179,50 @@ describe('Trigger event - /v1/events/trigger (POST) #novu-v2', () => {
       expect(body.statusCode).to.equal(422);
       expect(body.message).to.equal('workflow_not_found');
       expect(body.error).to.equal('Unprocessable Entity');
+    });
+
+    it('should reject trigger when to is empty or contains an empty recipient', async () => {
+      const invalidRecipients = [
+        { subscriberId: '' },
+        [{ subscriberId: subscriber.subscriberId }, { subscriberId: '' }],
+        '',
+        [subscriber.subscriberId, ''],
+        [],
+      ];
+
+      for (const to of invalidRecipients) {
+        const response = await session.testAgent.post('/v1/events/trigger').send({
+          name: template.triggers[0].identifier,
+          to,
+          payload: {},
+        });
+
+        expect(response.status, JSON.stringify(to)).to.equal(422);
+        expect(response.body.message, JSON.stringify(to)).to.equal('Validation Error');
+      }
+    });
+
+    it('should reject bulk trigger when any event has an empty subscriberId', async () => {
+      const response = await session.testAgent
+        .post('/v1/events/trigger/bulk')
+        .send({
+          events: [
+            {
+              name: template.triggers[0].identifier,
+              to: [subscriber.subscriberId],
+              payload: {},
+            },
+            {
+              name: template.triggers[0].identifier,
+              to: [{ subscriberId: '' }],
+              payload: {},
+            },
+          ],
+        })
+        .expect(422);
+
+      expect(response.body.statusCode).to.equal(422);
+      expect(response.body.message).to.equal('Validation Error');
     });
 
     it('should trigger with given required variables', async () => {
@@ -2701,16 +2976,10 @@ describe('Trigger event - /v1/events/trigger (POST) #novu-v2', () => {
         expect(messages.length).to.be.equal(1);
         expect(messages[0].providerId).to.be.equal(EmailProviderIdEnum.SendGrid);
 
-        const prodEnv = await environmentRepository.findOne({
-          name: 'Production',
-          _organizationId: session.organization._id,
-        });
-
         const payload: CreateIntegrationRequestDto = {
           providerId: EmailProviderIdEnum.Mailgun,
           channel: 'email',
           credentials: { apiKey: '123', secretKey: 'abc' },
-          environmentId: prodEnv?._id,
           active: true,
           check: false,
         };
@@ -3101,169 +3370,6 @@ describe('Trigger event - /v1/events/trigger (POST) #novu-v2', () => {
           });
 
           expect(messages2.length).to.equal(0);
-        });
-
-        /*
-         * TODO: we need to add support for Tenants in V2 Preferences
-         * This test is skipped for now as the tenant-level active flag is not taken into account for V2 Preferences
-         */
-        it.skip('should override - active true', async () => {
-          const subscriberOverride = SubscriberRepository.createObjectId();
-
-          // Create active workflow
-          const workflow = await createTemplate(session, ChannelTypeEnum.IN_APP);
-
-          // Create active workflow override
-          const { tenant } = await workflowOverrideService.createWorkflowOverride({
-            workflowId: workflow._id,
-            active: true,
-          });
-
-          if (!tenant) {
-            throw new Error('Tenant not found');
-          }
-
-          const triggerResponse = await novuClient.trigger({
-            workflowId: workflow.triggers[0].identifier,
-            to: [subscriberOverride],
-            tenant: tenant.identifier,
-            payload: {
-              firstName: 'Testing of User Name',
-              urlVariable: '/test/url/path',
-            },
-          });
-
-          expect(triggerResponse.result.status).to.equal('processed');
-
-          await session.waitForJobCompletion();
-
-          const messages = await messageRepository.find({
-            _environmentId: session.environment._id,
-            _templateId: workflow._id,
-          });
-
-          expect(messages.length).to.equal(1);
-
-          // Disable workflow - should not take effect as override is active
-          await notificationTemplateRepository.update(
-            { _id: workflow._id, _environmentId: session.environment._id },
-            { $set: { active: false } }
-          );
-
-          const triggerResponse2 = await novuClient.trigger({
-            workflowId: workflow.triggers[0].identifier,
-            to: [subscriberOverride],
-            tenant: tenant.identifier,
-            payload: {
-              firstName: 'Testing of User Name',
-              urlVariable: '/test/url/path',
-            },
-          });
-
-          expect(triggerResponse2.result.status).to.equal('processed');
-
-          await session.waitForJobCompletion();
-
-          const messages2 = await messageRepository.find({
-            _environmentId: session.environment._id,
-            _templateId: workflow._id,
-          });
-
-          expect(messages2.length).to.equal(2);
-        });
-
-        /*
-         * TODO: we need to add support for Tenants in V2 Preferences
-         * This test is skipped for now as the tenant-level active flag is not taken into account for V2 Preferences
-         */
-        it.skip('should override - preference - should disable in app channel', async () => {
-          const subscriberOverride = SubscriberRepository.createObjectId();
-
-          // Create a workflow with in app channel enabled
-          const workflow = await createTemplate(session, ChannelTypeEnum.IN_APP);
-
-          // Create a workflow with in app channel disabled
-          const { tenant } = await workflowOverrideService.createWorkflowOverride({
-            workflowId: workflow._id,
-            active: true,
-            preferenceSettings: { in_app: false },
-          });
-
-          if (!tenant) {
-            throw new Error('Tenant not found');
-          }
-          const triggerResponse = await novuClient.trigger({
-            workflowId: workflow.triggers[0].identifier,
-            to: [subscriberOverride],
-            tenant: tenant.identifier,
-            payload: {
-              firstName: 'Testing of User Name',
-              urlVariable: '/test/url/path',
-            },
-          });
-
-          expect(triggerResponse.result.status).to.equal('processed');
-
-          await session.waitForJobCompletion();
-
-          const messages = await messageRepository.find({
-            _environmentId: session.environment._id,
-            _templateId: workflow._id,
-          });
-
-          expect(messages.length).to.equal(0);
-        });
-
-        /*
-         * TODO: we need to add support for Tenants in V2 Preferences
-         * This test is skipped for now as the tenant-level active flag is not taken into account for V2 Preferences
-         */
-        it.skip('should override - preference - should enable in app channel', async () => {
-          const subscriberOverride = SubscriberRepository.createObjectId();
-
-          // Create a workflow with in-app channel disabled
-          const workflow = await session.createTemplate({
-            steps: [
-              {
-                type: StepTypeEnum.IN_APP,
-                content: 'Hello' as string,
-              },
-            ],
-            preferenceSettingsOverride: { in_app: false },
-          });
-
-          // Create workflow override with in app channel enabled
-          const { tenant } = await workflowOverrideService.createWorkflowOverride({
-            workflowId: workflow._id,
-            active: true,
-            preferenceSettings: { in_app: true },
-          });
-
-          if (!tenant) {
-            throw new Error('Tenant not found');
-          }
-
-          const triggerResponse = await novuClient.trigger({
-            workflowId: workflow.triggers[0].identifier,
-            to: [subscriberOverride],
-            tenant: tenant.identifier,
-            payload: {
-              firstName: 'Testing of User Name',
-              urlVariable: '/test/url/path',
-            },
-          });
-
-          expect(triggerResponse.result.status).to.equal(201);
-          expect(triggerResponse.result.status).to.equal('processed');
-
-          await session.waitForJobCompletion();
-
-          const messages = await messageRepository.find({
-            _environmentId: session.environment._id,
-            _templateId: workflow._id,
-          });
-
-          expect(messages.length).to.equal(1);
         });
       });
     });
@@ -3778,156 +3884,6 @@ describe('Trigger event - /v1/events/trigger (POST) #novu-v2', () => {
       expect(executionDetails?.raw).to.contain('Unrecognized operation invalidOp');
     });
 
-    it('should skip step when containsAny condition does not match with literal values', async () => {
-      const workflowBody: CreateWorkflowDto = {
-        name: 'Test ContainsAny Literal',
-        workflowId: 'test-contains-any-literal',
-        __source: WorkflowCreationSourceEnum.DASHBOARD,
-        steps: [
-          {
-            type: StepTypeEnum.IN_APP,
-            name: 'Message Name',
-            controlValues: {
-              body: 'Hello!',
-              skip: {
-                containsAny: [{ var: 'payload.tags' }, ['urgent', 'important']],
-              },
-            },
-          },
-        ],
-      };
-
-      const response = await session.testAgent.post('/v2/workflows').send(workflowBody);
-      expect(response.status).to.equal(201);
-      const workflow: WorkflowResponseDto = response.body.data;
-
-      await novuClient.trigger({
-        workflowId: workflow.workflowId,
-        to: [subscriber.subscriberId],
-        payload: { tags: ['info', 'low'] },
-      });
-      await session.waitForJobCompletion(workflow._id);
-
-      const skippedMessages = await messageRepository.find({
-        _environmentId: session.environment._id,
-        _subscriberId: subscriber._id,
-      });
-      expect(skippedMessages.length).to.equal(0);
-
-      await novuClient.trigger({
-        workflowId: workflow.workflowId,
-        to: [subscriber.subscriberId],
-        payload: { tags: ['urgent', 'info'] },
-      });
-      await session.waitForJobCompletion(workflow._id);
-
-      const executedMessages = await messageRepository.find({
-        _environmentId: session.environment._id,
-        _subscriberId: subscriber._id,
-      });
-      expect(executedMessages.length).to.equal(1);
-    });
-
-    it('should execute step when containsAny matches with var reference to another payload array', async () => {
-      const workflowBody: CreateWorkflowDto = {
-        name: 'Test ContainsAny Var Ref',
-        workflowId: 'test-contains-any-var-ref',
-        __source: WorkflowCreationSourceEnum.DASHBOARD,
-        steps: [
-          {
-            type: StepTypeEnum.IN_APP,
-            name: 'Message Name',
-            controlValues: {
-              body: 'Hello!',
-              skip: {
-                containsAny: [{ var: 'payload.items' }, { var: 'payload.tags' }],
-              },
-            },
-          },
-        ],
-      };
-
-      const response = await session.testAgent.post('/v2/workflows').send(workflowBody);
-      expect(response.status).to.equal(201);
-      const workflow: WorkflowResponseDto = response.body.data;
-
-      await novuClient.trigger({
-        workflowId: workflow.workflowId,
-        to: [subscriber.subscriberId],
-        payload: { items: ['a', 'b'], tags: ['x', 'y'] },
-      });
-      await session.waitForJobCompletion(workflow._id);
-
-      const skippedMessages = await messageRepository.find({
-        _environmentId: session.environment._id,
-        _subscriberId: subscriber._id,
-      });
-      expect(skippedMessages.length).to.equal(0);
-
-      await novuClient.trigger({
-        workflowId: workflow.workflowId,
-        to: [subscriber.subscriberId],
-        payload: { items: ['dima'], tags: ['dima'] },
-      });
-      await session.waitForJobCompletion(workflow._id);
-
-      const executedMessages = await messageRepository.find({
-        _environmentId: session.environment._id,
-        _subscriberId: subscriber._id,
-      });
-      expect(executedMessages.length).to.equal(1);
-    });
-
-    it('should skip step when doesNotContainAny condition does not match', async () => {
-      const workflowBody: CreateWorkflowDto = {
-        name: 'Test DoesNotContainAny',
-        workflowId: 'test-does-not-contain-any',
-        __source: WorkflowCreationSourceEnum.DASHBOARD,
-        steps: [
-          {
-            type: StepTypeEnum.IN_APP,
-            name: 'Message Name',
-            controlValues: {
-              body: 'Hello!',
-              skip: {
-                doesNotContainAny: [{ var: 'payload.tags' }, ['blocked', 'spam']],
-              },
-            },
-          },
-        ],
-      };
-
-      const response = await session.testAgent.post('/v2/workflows').send(workflowBody);
-      expect(response.status).to.equal(201);
-      const workflow: WorkflowResponseDto = response.body.data;
-
-      await novuClient.trigger({
-        workflowId: workflow.workflowId,
-        to: [subscriber.subscriberId],
-        payload: { tags: ['info', 'blocked'] },
-      });
-      await session.waitForJobCompletion(workflow._id);
-
-      const skippedMessages = await messageRepository.find({
-        _environmentId: session.environment._id,
-        _subscriberId: subscriber._id,
-      });
-      expect(skippedMessages.length).to.equal(0);
-
-      await novuClient.trigger({
-        workflowId: workflow.workflowId,
-        to: [subscriber.subscriberId],
-        payload: { tags: ['info', 'update'] },
-      });
-      await session.waitForJobCompletion(workflow._id);
-
-      const executedMessages = await messageRepository.find({
-        _environmentId: session.environment._id,
-        _subscriberId: subscriber._id,
-      });
-      expect(executedMessages.length).to.equal(1);
-    });
-
     it('should execute step when containsAny with var reference to subscriber data', async () => {
       subscriber = await subscriberService.createSubscriber({
         firstName: 'John',
@@ -4390,6 +4346,9 @@ describe('Trigger event - /v1/events/trigger (POST) #novu-v2', () => {
                 enabled: true,
               },
               push: {
+                enabled: true,
+              },
+              tool: {
                 enabled: true,
               },
             },

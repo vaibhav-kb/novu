@@ -1,24 +1,26 @@
-import { Injectable } from '@nestjs/common';
-import { AnalyticsService, buildSubscriberKey, InvalidateCacheService } from '@novu/application-generic';
+import { Injectable, NotFoundException } from '@nestjs/common';
+import { buildSubscriberKey, InvalidateCacheService } from '@novu/application-generic';
 import { SubscriberRepository } from '@novu/dal';
-import { GetSubscriber, GetSubscriberCommand } from '../get-subscriber';
 import { DeleteSubscriberCredentialsCommand } from './delete-subscriber-credentials.command';
 
 @Injectable()
 export class DeleteSubscriberCredentials {
   constructor(
     private invalidateCache: InvalidateCacheService,
-    private subscriberRepository: SubscriberRepository,
-    private analyticsService: AnalyticsService,
-    private getSubscriberUseCase: GetSubscriber
+    private subscriberRepository: SubscriberRepository
   ) {}
 
   async execute(command: DeleteSubscriberCredentialsCommand): Promise<void> {
-    const foundSubscriber = await this.getSubscriberUseCase.execute(
-      GetSubscriberCommand.create({
-        ...command,
-      })
+    const foundSubscriber = await this.subscriberRepository.findBySubscriberId(
+      command.environmentId,
+      command.subscriberId,
+      true,
+      '_id subscriberId'
     );
+
+    if (!foundSubscriber) {
+      throw new NotFoundException(`Subscriber '${command.subscriberId}' was not found`);
+    }
 
     await this.deleteSubscriberCredentialsOfOneProvider(
       foundSubscriber.subscriberId,
@@ -26,12 +28,6 @@ export class DeleteSubscriberCredentials {
       command.providerId,
       foundSubscriber._id
     );
-
-    this.analyticsService.mixpanelTrack('Delete Subscriber Credentials - [Subscribers]', '', {
-      providerId: command.providerId,
-      _organization: command.organizationId,
-      _subscriberId: foundSubscriber._id,
-    });
   }
 
   private async deleteSubscriberCredentialsOfOneProvider(

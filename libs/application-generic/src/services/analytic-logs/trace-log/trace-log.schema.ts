@@ -40,14 +40,14 @@ const schemaDefinition = {
   expires_at: { type: CHDateTime64(3, 'UTC') },
 
   // Step run metadata
-  step_run_type: { type: CHString('') }, // default value is empty string
+  step_run_type: { type: CHLowCardinality(CHString(), '') }, // default value is empty string
 
   // Workflow run metadata
   workflow_run_identifier: { type: CHString('') }, // default value is empty string
   workflow_id: { type: CHString('') }, // Maps to NotificationTemplateEntity._id
 
   // Provider metadata
-  provider_id: { type: CHString('') },
+  provider_id: { type: CHLowCardinality(CHString(), '') },
 
   // Workflow run columns (14 new columns)
   workflow_name: { type: CHString('') },
@@ -59,9 +59,9 @@ const schemaDefinition = {
   topics: { type: CHString('') }, // JSON array of topics
   is_digest: { type: CHBoolean(false) },
   digested_workflow_run_id: { type: CHString('') }, // Reference to parent digest if this is a digested notification
-  delivery_lifecycle_status: { type: CHLowCardinality(CHString('')) },
-  delivery_lifecycle_detail: { type: CHLowCardinality(CHString('')) },
-  severity: { type: CHLowCardinality(CHString('')) },
+  delivery_lifecycle_status: { type: CHLowCardinality(CHString(), '') },
+  delivery_lifecycle_detail: { type: CHLowCardinality(CHString(), '') },
+  severity: { type: CHLowCardinality(CHString(), '') },
   critical: { type: CHBoolean(false) },
   context_keys: { type: CHArray(CHString(), []) },
 };
@@ -79,7 +79,9 @@ export const TTL: keyof typeof schemaDefinition = 'expires_at';
 const clickhouseSchemaOptions = {
   table_name: TABLE_NAME,
   engine: 'MergeTree',
-  order_by: `(${ORDER_BY.join(', ')})` as any,
+  // The table's sort key, as the migrations create it; ORDER_BY lists the columns a query may sort by.
+  order_by:
+    '(organization_id, environment_id, entity_type, toDate(created_at), entity_id)' as keyof typeof schemaDefinition,
   additional_options: ['PARTITION BY toYYYYMM(created_at)', `TTL toDateTime(${TTL})`],
 };
 
@@ -152,6 +154,7 @@ export type EventType =
   | 'webhook_filter_retrying'
   | 'webhook_filter_failed'
   | 'integration_selected'
+  | 'integration_conditions_matched'
   | 'layout_not_found'
   | 'layout_selected'
   | 'tenant_selected'
@@ -161,6 +164,13 @@ export type EventType =
   | 'chat_phone_missing'
   | 'push_tokens_missing'
   | 'chat_some_channels_skipped'
+  | 'chat_agent_integration_not_linked'
+  | 'chat_agent_unsupported_endpoint'
+  | 'chat_agent_no_eligible_channels'
+  | 'chat_agent_channels_fallback'
+  | 'chat_agent_platform_thread_persist_failed'
+  | 'chat_files_sent'
+  | 'chat_files_not_sent'
   | 'msteams_bot_not_installed'
   | 'msteams_channel_not_found'
   | 'msteams_user_not_found'
@@ -183,6 +193,7 @@ export type EventType =
   | 'step_canceled'
   | 'request_received'
   | 'request_queued'
+  | 'request_delivered'
   | 'request_failed'
   | 'request_organization_not_found'
   | 'request_environment_not_found'
@@ -204,6 +215,7 @@ export type EventType =
   | 'workflow_context_resolution_completed'
   | 'workflow_execution_failed'
   | 'step_skipped'
+  | 'step_conditions_passed'
   | 'step_skipped_outside_of_the_schedule'
   | 'step_extended_to_schedule'
   | 'step_skipped_max_extensions_reached'

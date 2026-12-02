@@ -1,8 +1,10 @@
 import { useCallback, useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { ConversationFilters } from '@/api/conversations';
-import { DEFAULT_DATE_RANGE } from '@/components/activity/constants';
+import { defaultConversationFilters } from '@/components/conversations/constants';
 import { ConversationFiltersData, ConversationUrlState } from '@/types/conversation';
+
+const DEFAULT_DATE_RANGE = defaultConversationFilters.dateRange;
 
 function parseFilters(searchParams: URLSearchParams): ConversationFilters {
   const result: ConversationFilters = {};
@@ -10,6 +12,11 @@ function parseFilters(searchParams: URLSearchParams): ConversationFilters {
   const subscriberId = searchParams.get('subscriberId');
   if (subscriberId) {
     result.subscriberId = subscriberId;
+  }
+
+  const agentId = searchParams.get('agentId');
+  if (agentId) {
+    result.agentId = agentId;
   }
 
   const provider = searchParams.get('provider')?.split(',').filter(Boolean);
@@ -32,6 +39,7 @@ function parseFilterValues(searchParams: URLSearchParams): ConversationFiltersDa
   return {
     dateRange: searchParams.get('dateRange') || DEFAULT_DATE_RANGE,
     subscriberId: searchParams.get('subscriberId') || '',
+    agentId: searchParams.get('agentId') || '',
     provider: searchParams.get('provider')?.split(',').filter(Boolean) || [],
     conversationId: searchParams.get('conversationId') || '',
   };
@@ -69,6 +77,10 @@ export function useConversationUrlState(): ConversationUrlState & {
 
       if (data.subscriberId) {
         newParams.set('subscriberId', data.subscriberId);
+      }
+
+      if (data.agentId) {
+        newParams.set('agentId', data.agentId);
       }
 
       if (data.provider?.length) {

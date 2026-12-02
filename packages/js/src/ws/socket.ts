@@ -1,5 +1,6 @@
+import type { AgentEventEnvelope } from '@novu/agent-event-protocol';
 import io, { Socket as SocketIO } from 'socket.io-client';
-import { InboxService } from '../api';
+import type { InboxService, SessionRefresher } from '../api';
 import { BaseModule } from '../base-module';
 import {
   NotificationReceivedEvent,
@@ -7,6 +8,7 @@ import {
   NotificationUnseenEvent,
   NovuEventEmitter,
   SocketEventNames,
+  WebChatAgentEvent,
 } from '../event-emitter';
 import { Notification } from '../notifications';
 import {
@@ -20,12 +22,15 @@ import {
   WebSocketEvent,
 } from '../types';
 import { NovuError } from '../utils/errors';
+import { sanitizeInAppRedirect } from '../utils/in-app-redirect-url';
+import { isJwtExpired } from '../utils/jwt';
 import type { BaseSocketInterface } from './base-socket';
 
 const PRODUCTION_SOCKET_URL = 'https://ws.novu.co';
 const NOTIFICATION_RECEIVED: NotificationReceivedEvent = 'notifications.notification_received';
 const UNSEEN_COUNT_CHANGED: NotificationUnseenEvent = 'notifications.unseen_count_changed';
 const UNREAD_COUNT_CHANGED: NotificationUnreadEvent = 'notifications.unread_count_changed';
+const WEB_CHAT_AGENT_EVENT: WebChatAgentEvent = 'web_chat.agent_event';
 
 const mapToNotification = ({
   _id,
@@ -62,8 +67,10 @@ const mapToNotification = ({
     email: subscriber?.email,
     phone: subscriber?.phone,
   };
-  const primaryCta = cta.action?.buttons?.find((button: any) => button.type === ActionTypeEnum.PRIMARY);
-  const secondaryCta = cta.action?.buttons?.find((button: any) => button.type === ActionTypeEnum.SECONDARY);
+  const primaryCta = cta.action?.buttons?.find((button: { type?: string }) => button.type === ActionTypeEnum.PRIMARY);
+  const secondaryCta = cta.action?.buttons?.find(
+    (button: { type?: string }) => button.type === ActionTypeEnum.SECONDARY
+  );
   const actionType = cta.action?.result?.type;
   const actionStatus = cta.action?.status;
 
@@ -91,31 +98,16 @@ const mapToNotification = ({
     primaryAction: primaryCta && {
       label: primaryCta.content,
       isCompleted: actionType === ActionTypeEnum.PRIMARY && actionStatus === NotificationActionStatus.DONE,
-      redirect: primaryCta.url
-        ? {
-            target: primaryCta.target,
-            url: primaryCta.url,
-          }
-        : undefined,
+      redirect: sanitizeInAppRedirect(primaryCta.url, primaryCta.target),
     },
     secondaryAction: secondaryCta && {
       label: secondaryCta.content,
       isCompleted: actionType === ActionTypeEnum.SECONDARY && actionStatus === NotificationActionStatus.DONE,
-      redirect: secondaryCta.url
-        ? {
-            target: secondaryCta.target,
-            url: secondaryCta.url,
-          }
-        : undefined,
+      redirect: sanitizeInAppRedirect(secondaryCta.url, secondaryCta.target),
     },
     channelType: channel,
     tags,
-    redirect: cta.data?.url
-      ? {
-          url: cta.data.url,
-          target: cta.data.target,
-        }
-      : undefined,
+    redirect: sanitizeInAppRedirect(cta.data?.url, cta.data?.target),
     data,
     workflow,
     severity,
@@ -128,17 +120,23 @@ export class Socket extends BaseModule implements BaseSocketInterface {
   #socketIo: SocketIO | undefined;
   #socketUrl: string;
   #socketOptions?: Record<string, unknown>;
+  #refreshSession?: SessionRefresher;
+  /** The token sent with the latest connection attempt. */
+  #handshakeToken: string | undefined;
+  #tokenRetryTimeout: ReturnType<typeof setTimeout> | undefined;
 
   constructor({
     socketUrl,
     socketOptions,
     inboxServiceInstance,
     eventEmitterInstance,
+    refreshSession,
   }: {
     socketUrl?: string;
     socketOptions?: Record<string, unknown>;
     inboxServiceInstance: InboxService;
     eventEmitterInstance: NovuEventEmitter;
+    refreshSession?: SessionRefresher;
   }) {
     super({
       eventEmitterInstance,
@@ -147,6 +145,7 @@ export class Socket extends BaseModule implements BaseSocketInterface {
     this.#emitter = eventEmitterInstance;
     this.#socketUrl = socketUrl ?? PRODUCTION_SOCKET_URL;
     this.#socketOptions = socketOptions;
+    this.#refreshSession = refreshSession;
   }
 
   protected onSessionSuccess({ token }: Session): void {
@@ -171,6 +170,49 @@ export class Socket extends BaseModule implements BaseSocketInterface {
     });
   };
 
+  #agentEvent = (envelope: AgentEventEnvelope) => {
+    this.#emitter.emit(WEB_CHAT_AGENT_EVENT, {
+      result: envelope,
+    });
+  };
+
+  /** Sends the current token with the next connection attempt. */
+  #useCurrentToken(socket: SocketIO): void {
+    socket.io.opts.query = { ...socket.io.opts.query, token: `${this.#token}` };
+    this.#handshakeToken = this.#token;
+  }
+
+  /**
+   * The server checks the token only when the socket connects. When it rejects an expired token it disconnects
+   * the socket, and socket.io does not reconnect after a server disconnect, so get a new token and connect again.
+   */
+  async #reconnectWithFreshToken(socket: SocketIO): Promise<void> {
+    this.#tokenRetryTimeout = undefined;
+    const refreshSession = this.#refreshSession;
+    if (!refreshSession || socket !== this.#socketIo || !isJwtExpired(this.#handshakeToken)) {
+      return;
+    }
+
+    const hasFreshToken = !isJwtExpired(this.#token) || (await refreshSession().catch(() => false));
+
+    if (socket !== this.#socketIo) {
+      return;
+    }
+
+    if (!hasFreshToken) {
+      // socket.io stopped retrying after the server disconnect, so keep trying here until a token comes back.
+      this.#tokenRetryTimeout = setTimeout(
+        () => void this.#reconnectWithFreshToken(socket),
+        socket.io.reconnectionDelayMax()
+      );
+
+      return;
+    }
+
+    this.#useCurrentToken(socket);
+    socket.connect();
+  }
+
   async #initializeSocket(): Promise<void> {
     if (this.#socketIo) {
       return;
@@ -188,6 +230,18 @@ export class Socket extends BaseModule implements BaseSocketInterface {
       ...(this.#socketOptions ?? {}),
     });
 
+    const socket = this.#socketIo;
+    this.#handshakeToken = this.#token;
+
+    socket.io.on('reconnect_attempt', () => {
+      this.#useCurrentToken(socket);
+
+      if (this.#refreshSession && isJwtExpired(this.#token)) {
+        // This attempt still carries the expired token; the next one picks up the new token.
+        this.#refreshSession().catch(() => false);
+      }
+    });
+
     this.#socketIo.on('connect', () => {
       this.#emitter.emit('socket.connect.resolved', { args });
     });
@@ -196,9 +250,22 @@ export class Socket extends BaseModule implements BaseSocketInterface {
       this.#emitter.emit('socket.connect.resolved', { args, error });
     });
 
+    this.#socketIo.on('disconnect', (reason) => {
+      if (this.#socketIo !== undefined && socket !== this.#socketIo) {
+        return;
+      }
+
+      this.#emitter.emit('socket.disconnect.resolved', { args });
+
+      if (reason === 'io server disconnect') {
+        void this.#reconnectWithFreshToken(socket);
+      }
+    });
+
     this.#socketIo?.on(WebSocketEvent.RECEIVED, this.#notificationReceived);
     this.#socketIo?.on(WebSocketEvent.UNSEEN, this.#unseenCountChanged);
     this.#socketIo?.on(WebSocketEvent.UNREAD, this.#unreadCountChanged);
+    this.#socketIo?.on(WebSocketEvent.AGENT_EVENT, this.#agentEvent);
   }
 
   async #handleConnectSocket(): Result<void> {
@@ -213,6 +280,8 @@ export class Socket extends BaseModule implements BaseSocketInterface {
 
   async #handleDisconnectSocket(): Result<void> {
     try {
+      clearTimeout(this.#tokenRetryTimeout);
+      this.#tokenRetryTimeout = undefined;
       this.#socketIo?.disconnect();
       this.#socketIo = undefined;
 
@@ -224,7 +293,10 @@ export class Socket extends BaseModule implements BaseSocketInterface {
 
   isSocketEvent(eventName: string): eventName is SocketEventNames {
     return (
-      eventName === NOTIFICATION_RECEIVED || eventName === UNSEEN_COUNT_CHANGED || eventName === UNREAD_COUNT_CHANGED
+      eventName === NOTIFICATION_RECEIVED ||
+      eventName === UNSEEN_COUNT_CHANGED ||
+      eventName === UNREAD_COUNT_CHANGED ||
+      eventName === WEB_CHAT_AGENT_EVENT
     );
   }
 

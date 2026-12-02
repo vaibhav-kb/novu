@@ -284,7 +284,14 @@ describe('API Rate Limiting #novu-v2', () => {
                 for (const { path, count } of requests) {
                   for (let index = 0; index < count; index += 1) {
                     const response = await request(pathPrefix + path);
-                    lastResponse = response;
+
+                    /*
+                     * The bucket refills one token every 200ms while the loop runs, so any late request can
+                     * succeed. Throttled scenarios assert on the last 429 response, not on the last response.
+                     */
+                    if (expectedStatus !== 429 || response.statusCode === 429) {
+                      lastResponse = response;
+                    }
 
                     if (response.statusCode === 429) {
                       throttledResponseCount += 1;
@@ -310,15 +317,28 @@ describe('API Rate Limiting #novu-v2', () => {
               });
 
               it(`should return a ${HttpResponseHeaderKeysEnum.RATELIMIT_RESET} header of ${expectedReset}`, async () => {
-                expect(lastResponse.headers[HttpResponseHeaderKeysEnum.RATELIMIT_RESET.toLowerCase()]).to.equal(
-                  `${expectedReset}`
-                );
+                const resetHeader = lastResponse.headers[HttpResponseHeaderKeysEnum.RATELIMIT_RESET.toLowerCase()];
+
+                if (expectedStatus === 429 && expectedReset === 1) {
+                  // At the window boundary, reset can be 0 or 1 depending on timing.
+                  expect(Number(resetHeader)).to.be.at.least(0).and.at.most(1);
+
+                  return;
+                }
+
+                expect(resetHeader).to.equal(`${expectedReset}`);
               });
 
               it(`should return a ${HttpResponseHeaderKeysEnum.RETRY_AFTER} header of ${expectedRetryAfter}`, async () => {
-                expect(lastResponse.headers[HttpResponseHeaderKeysEnum.RETRY_AFTER.toLowerCase()]).to.equal(
-                  expectedRetryAfter && `${expectedRetryAfter}`
-                );
+                const retryAfterHeader = lastResponse.headers[HttpResponseHeaderKeysEnum.RETRY_AFTER.toLowerCase()];
+
+                if (expectedStatus === 429 && expectedRetryAfter === 1) {
+                  expect(Number(retryAfterHeader)).to.be.at.least(0).and.at.most(1);
+
+                  return;
+                }
+
+                expect(retryAfterHeader).to.equal(expectedRetryAfter && `${expectedRetryAfter}`);
               });
 
               const expectedMinThrottled = Math.floor(

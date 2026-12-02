@@ -32,14 +32,14 @@ const createWsGatewayStub = (result) => {
         fetchSockets: sinon.stub().resolves(result),
       }),
     },
-  } as WSGateway;
+  } as unknown as WSGateway;
 };
 
 describe('ExternalServicesRoute', () => {
   let externalServicesRoute: ExternalServicesRoute;
   let wsGatewayStub;
-  let findOneStub: sinon.Stub;
-  let getCountStub: sinon.Stub;
+  let findOneStub: sinon.SinonStub;
+  let getCountStub: sinon.SinonStub;
   const messageRepository = new MessageRepository();
 
   beforeEach(() => {
@@ -95,6 +95,38 @@ describe('ExternalServicesRoute', () => {
         unreadCount: 5,
         hasMore: false,
       });
+    });
+
+    it('should forward agent event envelopes without inbox count side effects', async () => {
+      const payload = {
+        version: '1',
+        conversationId: 'conversation-id',
+        agentId: 'agent-id',
+        runId: 'run-id',
+        turnId: 'turn-id',
+        sequence: 3,
+        timestamp: new Date().toISOString(),
+        event: { type: 'channel.typing', state: 'on' },
+      };
+      const command = ExternalServicesRouteCommand.create({
+        event: WebSocketEventEnum.AGENT_EVENT,
+        userId,
+        _environmentId: environmentId,
+        contextKeys: [],
+        payload,
+      });
+
+      await externalServicesRoute.execute(command);
+
+      sinon.assert.calledOnceWithExactly(
+        wsGatewayStub.sendMessage,
+        userId,
+        WebSocketEventEnum.AGENT_EVENT,
+        payload,
+        []
+      );
+      sinon.assert.notCalled(getCountStub);
+      sinon.assert.notCalled(findOneStub);
     });
   });
 });

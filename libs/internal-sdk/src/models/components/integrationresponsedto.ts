@@ -19,7 +19,7 @@ import {
 import { StepFilterDto, StepFilterDto$inboundSchema } from "./stepfilterdto.js";
 
 /**
- * The channel type for the integration, which defines how it communicates (e.g., email, SMS).
+ * The channel type for the integration, which defines how it communicates (e.g., email, SMS). Not set for agent-kind integrations.
  */
 export const IntegrationResponseDtoChannel = {
   InApp: "in_app",
@@ -27,12 +27,27 @@ export const IntegrationResponseDtoChannel = {
   Sms: "sms",
   Chat: "chat",
   Push: "push",
+  Tool: "tool",
 } as const;
 /**
- * The channel type for the integration, which defines how it communicates (e.g., email, SMS).
+ * The channel type for the integration, which defines how it communicates (e.g., email, SMS). Not set for agent-kind integrations.
  */
 export type IntegrationResponseDtoChannel = ClosedEnum<
   typeof IntegrationResponseDtoChannel
+>;
+
+/**
+ * Distinguishes delivery integrations from agent-runtime integrations. Defaults to "delivery". Agent integrations do not have a channel.
+ */
+export const IntegrationResponseDtoKind = {
+  Delivery: "delivery",
+  Agent: "agent",
+} as const;
+/**
+ * Distinguishes delivery integrations from agent-runtime integrations. Defaults to "delivery". Agent integrations do not have a channel.
+ */
+export type IntegrationResponseDtoKind = ClosedEnum<
+  typeof IntegrationResponseDtoKind
 >;
 
 export type IntegrationResponseDto = {
@@ -61,13 +76,17 @@ export type IntegrationResponseDto = {
    */
   providerId: string;
   /**
-   * The channel type for the integration, which defines how it communicates (e.g., email, SMS).
+   * The channel type for the integration, which defines how it communicates (e.g., email, SMS). Not set for agent-kind integrations.
    */
-  channel: IntegrationResponseDtoChannel;
+  channel?: IntegrationResponseDtoChannel | undefined;
   /**
-   * The credentials required for the integration to function, including API keys and other sensitive information.
+   * Distinguishes delivery integrations from agent-runtime integrations. Defaults to "delivery". Agent integrations do not have a channel.
    */
-  credentials: CredentialsDto;
+  kind?: IntegrationResponseDtoKind | undefined;
+  /**
+   * The decrypted credentials required for the integration to function (e.g. provider API keys, signing secrets). Only returned to dashboard/session-token callers; API-key authenticated callers receive the integration metadata without this field to avoid amplifying API-key leaks into provider-credential leaks.
+   */
+  credentials?: CredentialsDto | undefined;
   /**
    * The configurations required for enabling the additional configurations of the integration.
    */
@@ -93,15 +112,26 @@ export type IntegrationResponseDto = {
    */
   primary: boolean;
   /**
-   * An array of conditions associated with the integration that may influence its behavior or processing logic.
+   * Legacy StepFilter conditions. Ignored when `rules` is also set.
+   *
+   * @deprecated field: This will be removed in a future release, please migrate away from it as soon as possible.
    */
   conditions?: Array<StepFilterDto> | undefined;
+  /**
+   * JSONLogic used at send time to select this integration. Takes precedence over `conditions`.
+   */
+  rules?: { [k: string]: any } | null | undefined;
 };
 
 /** @internal */
 export const IntegrationResponseDtoChannel$inboundSchema: z.ZodNativeEnum<
   typeof IntegrationResponseDtoChannel
 > = z.nativeEnum(IntegrationResponseDtoChannel);
+
+/** @internal */
+export const IntegrationResponseDtoKind$inboundSchema: z.ZodNativeEnum<
+  typeof IntegrationResponseDtoKind
+> = z.nativeEnum(IntegrationResponseDtoKind);
 
 /** @internal */
 export const IntegrationResponseDto$inboundSchema: z.ZodType<
@@ -115,8 +145,9 @@ export const IntegrationResponseDto$inboundSchema: z.ZodType<
   name: z.string(),
   identifier: z.string(),
   providerId: z.string(),
-  channel: IntegrationResponseDtoChannel$inboundSchema,
-  credentials: CredentialsDto$inboundSchema,
+  channel: IntegrationResponseDtoChannel$inboundSchema.optional(),
+  kind: IntegrationResponseDtoKind$inboundSchema.optional(),
+  credentials: CredentialsDto$inboundSchema.optional(),
   configurations: ConfigurationsDto$inboundSchema.optional(),
   active: z.boolean(),
   deleted: z.boolean(),
@@ -124,6 +155,7 @@ export const IntegrationResponseDto$inboundSchema: z.ZodType<
   deletedBy: z.string().optional(),
   primary: z.boolean(),
   conditions: z.array(StepFilterDto$inboundSchema).optional(),
+  rules: z.nullable(z.record(z.any())).optional(),
 }).transform((v) => {
   return remap$(v, {
     "_id": "id",

@@ -9,14 +9,19 @@ import {
   WorkflowRun,
   WorkflowRunRepository,
 } from '@novu/application-generic';
-import { JobEntity, JobRepository } from '@novu/dal';
+import { JobEntity, JobRepository, NotificationEntity, NotificationRepository } from '@novu/dal';
 import { StepTypeEnum } from '@novu/shared';
 import { subDays } from 'date-fns';
 import { GetWorkflowRunResponseDto, StepRunDto } from '../../dtos/workflow-run-response.dto';
-import { mapTraceToExecutionDetailDto, mapWorkflowRunStatusToDto } from '../../shared/mappers';
+import {
+  mapTraceToExecutionDetailDto,
+  mapWorkflowRunStatusToDto,
+  toDeliveryLifecycleDetail,
+} from '../../shared/mappers';
 import { GetWorkflowRunCommand } from './get-workflow-run.command';
 
 const TRACE_AFTER_BUFFER_DAYS = 1;
+const EXECUTION_DETAILS_TRACE_LIMIT = 200;
 
 const workflowRunSelectColumns = [
   'workflow_run_id',
@@ -39,6 +44,7 @@ const workflowRunSelectColumns = [
   'created_at',
   'updated_at',
   'delivery_lifecycle_status',
+  'delivery_lifecycle_detail',
   'severity',
   'critical',
   'context_keys',
@@ -80,6 +86,7 @@ export class GetWorkflowRun {
     private stepRunRepository: StepRunRepository,
     private traceLogRepository: TraceLogRepository,
     private jobRepository: JobRepository,
+    private notificationRepository: NotificationRepository,
     private logger: PinoLogger
   ) {
     this.logger.setContext(this.constructor.name);
@@ -117,9 +124,9 @@ export class GetWorkflowRun {
       const workflowRun = workflowRunResult.data;
       const [stepRuns, overrides] = await Promise.all([
         this.getStepRunsForWorkflowRun(command, workflowRun),
-        this.getOverridesByTransactionId(workflowRun.transaction_id, command),
+        this.getOverrides(workflowRun.transaction_id, command),
       ]);
-      const workflowRunDto = this.mapWorkflowRunToDto(workflowRun, stepRuns, overrides);
+      const workflowRunDto = this.mapWorkflowRunToDto(workflowRun, stepRuns, overrides, command.includeRawTraces);
 
       return workflowRunDto;
     } catch (error) {
@@ -176,6 +183,33 @@ export class GetWorkflowRun {
     }
   }
 
+  private async getOverrides(transactionId: string, command: GetWorkflowRunCommand): Promise<Record<string, unknown>> {
+    try {
+      const notification: Pick<NotificationEntity, 'overrides'> | null = await this.notificationRepository.findOne(
+        {
+          _id: command.workflowRunId,
+          _environmentId: command.environmentId,
+        },
+        'overrides'
+      );
+
+      if (notification?.overrides && Object.keys(notification.overrides).length > 0) {
+        return notification.overrides;
+      }
+    } catch (error) {
+      this.logger.warn(
+        { error: error.message, workflowRunId: command.workflowRunId },
+        'Failed to get notification overrides data'
+      );
+    }
+
+    return this.getOverridesByTransactionId(transactionId, command);
+  }
+
+  /**
+   * BACKWARD COMPATIBILITY: runs created before overrides were stored on the
+   * notification only carry them on their jobs.
+   */
   private async getOverridesByTransactionId(
     transactionId: string,
     command: GetWorkflowRunCommand
@@ -295,6 +329,7 @@ export class GetWorkflowRun {
         where: traceQueryBuilder.build(),
         orderBy: 'created_at',
         orderDirection: 'ASC',
+        limit: EXECUTION_DETAILS_TRACE_LIMIT,
         select: traceSelectColumns,
       });
 
@@ -325,17 +360,19 @@ export class GetWorkflowRun {
     }
   }
 
-  private mapStepRunToDto(stepRun: IStepRunWithDetails): StepRunDto {
+  private mapStepRunToDto(stepRun: IStepRunWithDetails, includeRawTraces: boolean): StepRunDto {
     return {
       stepRunId: stepRun.step_run_id,
       stepId: stepRun.step_id,
       stepType: stepRun.step_type,
       providerId: stepRun.provider_id || undefined,
       status: stepRun.status,
+      errorCode: stepRun.error_code || undefined,
+      errorMessage: stepRun.error_message || undefined,
       createdAt: new Date(stepRun.created_at),
       updatedAt: new Date(stepRun.updated_at),
       digest: stepRun.digest ? JSON.parse(stepRun.digest) : undefined,
-      executionDetails: mapTraceToExecutionDetailDto(stepRun.executionDetails || []),
+      executionDetails: mapTraceToExecutionDetailDto(stepRun.executionDetails || [], includeRawTraces),
       scheduleExtensionsCount: stepRun.schedule_extensions_count,
     };
   }
@@ -343,7 +380,8 @@ export class GetWorkflowRun {
   private mapWorkflowRunToDto(
     workflowRun: WorkflowRunFetchResult,
     stepRuns: IStepRunWithDetails[],
-    overrides: Record<string, unknown>
+    overrides: Record<string, unknown>,
+    includeRawTraces: boolean
   ): GetWorkflowRunResponseDto {
     return {
       id: workflowRun.workflow_run_id,
@@ -355,16 +393,18 @@ export class GetWorkflowRun {
       subscriberId: workflowRun.external_subscriber_id || undefined,
       status: mapWorkflowRunStatusToDto(workflowRun.status),
       deliveryLifecycleStatus: workflowRun.delivery_lifecycle_status,
+      deliveryLifecycleDetail: toDeliveryLifecycleDetail(workflowRun.delivery_lifecycle_detail),
       triggerIdentifier: workflowRun.trigger_identifier,
       transactionId: workflowRun.transaction_id,
       createdAt: new Date(`${workflowRun.created_at} UTC`).toISOString(),
       updatedAt: new Date(`${workflowRun.updated_at} UTC`).toISOString(),
       payload: workflowRun.payload ? JSON.parse(workflowRun.payload) : {},
-      steps: stepRuns.map((stepRun) => this.mapStepRunToDto(stepRun)),
+      steps: stepRuns.map((stepRun) => this.mapStepRunToDto(stepRun, includeRawTraces)),
       severity: workflowRun.severity,
       critical: workflowRun.critical,
       contextKeys: workflowRun.context_keys,
       topics: workflowRun.topics ? JSON.parse(workflowRun.topics) : [],
+      digestedWorkflowRunId: workflowRun.digested_workflow_run_id || undefined,
       overrides,
     };
   }

@@ -7,6 +7,7 @@ import {
   WorkflowResponseDtoSortField,
   WorkflowStatusEnum,
 } from '@novu/api/models/components';
+import { ApiServiceLevelEnum } from '@novu/shared';
 import { UserSession } from '@novu/testing';
 import { expect } from 'chai';
 import { initNovuClassSdkInternalAuth } from '../../shared/helpers/e2e/sdk/e2e-sdk.helper';
@@ -18,6 +19,7 @@ describe('List Workflows - /workflows (GET) #novu-v2', () => {
   beforeEach(async () => {
     session = new UserSession();
     await session.initialize();
+    await session.updateOrganizationServiceLevel(ApiServiceLevelEnum.BUSINESS);
     novuClient = initNovuClassSdkInternalAuth(session);
   });
 
@@ -44,6 +46,14 @@ describe('List Workflows - /workflows (GET) #novu-v2', () => {
       const uniqueIds = new Set([...firstPageIds, ...secondPageIds]);
 
       expect(uniqueIds.size).to.equal(15);
+    });
+
+    it('should reject limit values above 100', async () => {
+      const { body } = await session.testAgent.get('/v2/workflows').query({ limit: 101 });
+
+      expect(body.statusCode).to.equal(422);
+      expect(body.message).to.equal('Validation Error');
+      expect(body.errors.general.messages).to.include('limit must not be greater than 100');
     });
 
     it('should correctly search workflows by name', async () => {

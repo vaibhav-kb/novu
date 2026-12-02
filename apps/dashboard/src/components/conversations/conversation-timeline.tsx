@@ -1,4 +1,4 @@
-import { Fragment, useId, useState } from 'react';
+import { Fragment, useId, useMemo, useState } from 'react';
 import {
   RiCheckboxCircleFill,
   RiExpandUpDownLine,
@@ -9,12 +9,17 @@ import {
 } from 'react-icons/ri';
 import { Link } from 'react-router-dom';
 import { ConversationActivityDto } from '@/api/conversations';
+import { MarkdownText } from '@/components/primitives/markdown-text';
 import { Skeleton } from '@/components/primitives/skeleton';
 import { useEnvironment } from '@/context/environment/hooks';
 import { getProviderSquareIconFileName } from '@/utils/provider-square-icon';
 import { buildRoute, ROUTES } from '@/utils/routes';
 import { cn } from '@/utils/ui';
+import { isHitlTimelineActivity } from './conversation-hitl';
+import { HitlTimelineRow } from './conversation-hitl-row';
 import { ConversationStatusBadge } from './conversation-status-badge';
+import { toPlainTextPreview } from './conversation-text-preview';
+import { getTimelineLabel, groupActivitiesForTimeline } from './conversation-timeline-grouping';
 import { SubscriberFallbackAvatar } from './subscriber-fallback-avatar';
 
 type ConversationTimelineProps = {
@@ -40,13 +45,13 @@ function getActivityContent(activity: ConversationActivityDto): string {
 
 function formatActivityTimestamp(dateStr: string | undefined): string {
   if (!dateStr?.trim()) {
-    return '—';
+    return '-';
   }
 
   const d = new Date(dateStr);
 
   if (Number.isNaN(d.getTime())) {
-    return '—';
+    return '-';
   }
 
   const day = String(d.getDate()).padStart(2, '0');
@@ -70,13 +75,13 @@ function SenderHeader({ activity }: { activity: ConversationActivityDto }) {
   const name = activity.senderName ?? activity.senderId;
 
   return (
-    <div className="flex items-center gap-1">
-      <div className="bg-bg-weak flex h-5 items-center rounded p-0.5">
+    <div className="flex min-w-0 items-center gap-1">
+      <div className="bg-bg-weak flex h-5 shrink-0 items-center rounded p-0.5">
         <RiCheckboxCircleFill className="text-success-base size-4" />
       </div>
       <div
         className={cn(
-          'flex max-w-[150px] items-center gap-1 rounded border px-1 py-0.5',
+          'flex min-w-0 max-w-[150px] items-center gap-1 rounded border px-1 py-0.5',
           isAgent ? 'border-stroke-soft bg-white' : 'border-stroke-soft bg-bg-weak'
         )}
       >
@@ -88,7 +93,7 @@ function SenderHeader({ activity }: { activity: ConversationActivityDto }) {
         <span className="text-text-sub text-label-xs min-w-0 truncate font-medium">{name}</span>
       </div>
       {isAgent && (
-        <div className="border-stroke-soft flex items-center rounded border bg-white px-1 py-0.5">
+        <div className="border-stroke-soft flex shrink-0 items-center rounded border bg-white px-1 py-0.5">
           <RiRobot2Line className="text-text-soft size-4" />
         </div>
       )}
@@ -131,22 +136,22 @@ function MessageTimestamp({ activity }: { activity: ConversationActivityDto }) {
 function MessageContent({ content }: { content: string }) {
   const [expanded, setExpanded] = useState(false);
   const contentId = useId();
-  const isLong = content.length > 80;
-  const displayContent = expanded ? content : content.slice(0, 80);
+  const isLong = content.length > 80 || content.includes('\n');
+  const isCollapsed = isLong && !expanded;
+  const preview = useMemo(() => toPlainTextPreview(content), [content]);
 
   return (
     <div className="flex items-center gap-2.5 px-2 py-1">
-      <p
+      <div
         id={contentId}
+        dir="auto"
         className={cn(
           'text-label-xs min-w-0 flex-1 font-medium text-[#1a1a1a]',
-          !expanded && 'truncate',
-          expanded && 'wrap-break-word whitespace-pre-wrap'
+          isCollapsed ? 'truncate' : 'wrap-break-word whitespace-pre-wrap'
         )}
       >
-        {displayContent}
-        {isLong && !expanded && '...'}
-      </p>
+        {isCollapsed ? preview : <MarkdownText className="text-label-xs text-[#1a1a1a]">{content}</MarkdownText>}
+      </div>
       {isLong && (
         <button
           type="button"
@@ -170,7 +175,7 @@ function MessageCard({ activity }: { activity: ConversationActivityDto }) {
   return (
     <div className={cn('border-stroke-soft flex flex-col rounded-md border', isAgent ? 'bg-bg-weak' : 'bg-white')}>
       <div className="flex flex-col py-1">
-        <div className="flex items-center justify-between px-2 py-1">
+        <div className="flex items-center justify-between gap-2 px-2 py-1">
           <SenderHeader activity={activity} />
           <MessageTimestamp activity={activity} />
         </div>
@@ -181,10 +186,10 @@ function MessageCard({ activity }: { activity: ConversationActivityDto }) {
 }
 
 function InlineLogRow({ activity }: { activity: ConversationActivityDto }) {
-  const isAgentAction = activity.senderType === 'agent' || activity.senderType === 'system';
   const signalData = activity.signalData;
   const signalType = signalData?.type;
   const { currentEnvironment } = useEnvironment();
+  const label = getTimelineLabel(activity);
 
   const transactionId =
     signalType === 'trigger' && signalData?.type === 'trigger' ? signalData.payload?.transactionId : undefined;
@@ -195,10 +200,10 @@ function InlineLogRow({ activity }: { activity: ConversationActivityDto }) {
       : undefined;
 
   const icon =
-    signalType === 'trigger' ? (
+    signalType === 'trigger' || signalType === 'workflow_origin' ? (
       <RiRouteFill className="text-text-soft size-3.5 shrink-0" />
     ) : (
-      <RiRobot2Line className={cn('size-3.5 shrink-0', isAgentAction ? 'text-text-soft' : 'text-text-soft')} />
+      <RiRobot2Line className="text-text-soft size-3.5 shrink-0" />
     );
 
   return (
@@ -209,10 +214,10 @@ function InlineLogRow({ activity }: { activity: ConversationActivityDto }) {
           to={activityFeedLink}
           className="text-text-sub text-label-xs min-w-0 truncate font-medium underline decoration-dashed underline-offset-[3px] decoration-[currentColor]/40 transition-colors hover:text-text-strong hover:decoration-[currentColor]/70"
         >
-          {activity.content}
+          {label}
         </Link>
       ) : (
-        <span className="text-text-sub text-label-xs min-w-0 truncate font-medium">{activity.content}</span>
+        <span className="text-text-sub text-label-xs min-w-0 truncate font-medium">{label}</span>
       )}
       <span className="text-text-soft font-code shrink-0 text-[11px] leading-normal">•</span>
       <span className="text-text-soft shrink-0 text-[10px] font-medium leading-[14px]">
@@ -245,6 +250,18 @@ function ResolvedFooter({ totalCount }: { totalCount: number }) {
       </div>
     </div>
   );
+}
+
+function TimelineActivity({ activity }: { activity: ConversationActivityDto }) {
+  if (activity.type === 'message') {
+    return <MessageCard activity={activity} />;
+  }
+
+  if (isHitlTimelineActivity(activity)) {
+    return <HitlTimelineRow activity={activity} formatTimestamp={formatActivityTimestamp} />;
+  }
+
+  return <InlineLogRow activity={activity} />;
 }
 
 export function ConversationTimeline({
@@ -291,10 +308,10 @@ export function ConversationTimeline({
       </div>
 
       <div className="flex flex-col">
-        {activities.map((activity, index) => (
+        {groupActivitiesForTimeline(activities).map((activity, index) => (
           <Fragment key={activity._id}>
             {index > 0 && <TimelineDivider />}
-            {activity.type === 'message' ? <MessageCard activity={activity} /> : <InlineLogRow activity={activity} />}
+            <TimelineActivity activity={activity} />
           </Fragment>
         ))}
 

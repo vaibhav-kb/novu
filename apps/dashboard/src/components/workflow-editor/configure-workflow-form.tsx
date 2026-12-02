@@ -1,6 +1,7 @@
 import { standardSchemaResolver } from '@hookform/resolvers/standard-schema';
 import {
   EnvironmentTypeEnum,
+  FeatureFlagsKeysEnum,
   MAX_DESCRIPTION_LENGTH,
   MAX_TAG_ELEMENTS,
   PermissionsEnum,
@@ -8,6 +9,7 @@ import {
   UpdateWorkflowDto,
   WorkflowResponseDto,
 } from '@novu/shared';
+import { useQuery } from '@tanstack/react-query';
 import { ChevronsUpDown, CircleDot, FilesIcon, FileText, Hash, Tags } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -17,13 +19,18 @@ import {
   RiArrowRightSLine,
   RiCodeSSlashLine,
   RiDeleteBin2Line,
+  RiErrorWarningFill,
   RiListView,
   RiMore2Fill,
+  RiRobot2Line,
   RiSettingsLine,
 } from 'react-icons/ri';
 import { Link, useNavigate } from 'react-router-dom';
 import type { ExternalToast } from 'sonner';
+import { getAgent, getAgentDetailQueryKey, getAgentIntegrationsQueryKey, listAgentIntegrations } from '@/api/agents';
+import { isAgentIntegrationConnected } from '@/components/agents/is-agent-integration-connected';
 import { ConfirmationModal } from '@/components/confirmation-modal';
+import { useCopilotWorkflowFormSync } from '@/components/copilot-web-chat';
 import { DeleteWorkflowDialog } from '@/components/delete-workflow-dialog';
 import { RouteFill } from '@/components/icons/route-fill';
 import { PageMeta } from '@/components/page-meta';
@@ -53,9 +60,12 @@ import { usePromotionalBanner } from '@/components/promotional/coming-soon-banne
 import { SidebarContent, SidebarHeader } from '@/components/side-navigation/sidebar';
 import { workflowSchema } from '@/components/workflow-editor/schema';
 import { UpdateWorkflowFn } from '@/components/workflow-editor/workflow-provider';
-import { useEnvironment } from '@/context/environment/hooks';
+import { requireEnvironment, useEnvironment } from '@/context/environment/hooks';
+import { parseWorkflowLimitError } from '@/hooks/use-create-workflow';
 import { useDeleteWorkflow } from '@/hooks/use-delete-workflow';
+import { useFeatureFlag } from '@/hooks/use-feature-flag';
 import { useFormAutosave } from '@/hooks/use-form-autosave';
+import { useHasPermission } from '@/hooks/use-has-permission';
 import { useSyncWorkflow } from '@/hooks/use-sync-workflow';
 import { useTags } from '@/hooks/use-tags';
 import { LocalizationResourceEnum } from '@/types/translations';
@@ -64,6 +74,7 @@ import { buildRoute, ROUTES } from '@/utils/routes';
 import { TelemetryEvent } from '@/utils/telemetry';
 import { cn } from '@/utils/ui';
 import { PayloadSchemaDrawer } from './payload-schema-drawer';
+import { SetupRow } from './setup-row';
 import { TranslationToggleSection } from './translation-toggle-section';
 
 interface ConfigureWorkflowFormProps {
@@ -85,6 +96,53 @@ type TagInputFieldProps = {
   onBlur: () => void;
   hasReachedTagLimit: boolean;
 };
+
+type WorkflowAgentAssignmentSummaryProps = {
+  agentIdentifier: string;
+};
+
+function WorkflowAgentAssignmentSummary({ agentIdentifier }: WorkflowAgentAssignmentSummaryProps) {
+  const { currentEnvironment } = useEnvironment();
+  const has = useHasPermission();
+  const canReadAgents = has({ permission: PermissionsEnum.AGENT_READ });
+
+  const agentQuery = useQuery({
+    queryKey: getAgentDetailQueryKey(currentEnvironment?._id, agentIdentifier),
+    queryFn: () => getAgent(requireEnvironment(currentEnvironment, 'No environment selected'), agentIdentifier),
+    enabled: Boolean(currentEnvironment) && canReadAgents,
+    retry: false,
+  });
+
+  const integrationsQuery = useQuery({
+    queryKey: getAgentIntegrationsQueryKey(currentEnvironment?._id, agentIdentifier),
+    queryFn: () =>
+      listAgentIntegrations({
+        environment: requireEnvironment(currentEnvironment, 'No environment selected'),
+        agentIdentifier,
+        limit: 100,
+      }),
+    enabled: Boolean(currentEnvironment) && canReadAgents,
+  });
+
+  const hasUnconfiguredChannel = integrationsQuery.data?.data.some(
+    (integrationLink) => !isAgentIntegrationConnected(integrationLink)
+  );
+
+  return (
+    <div className="flex min-w-0 items-center gap-1">
+      <RiRobot2Line className="text-text-soft size-4 shrink-0" />
+      <span className="text-text-soft truncate text-label-xs font-medium">
+        {agentQuery.data?.name ?? agentIdentifier}
+      </span>
+      {hasUnconfiguredChannel ? (
+        <RiErrorWarningFill
+          className="text-warning-base size-3.5 shrink-0"
+          aria-label="Some agent channels are not set up"
+        />
+      ) : null}
+    </div>
+  );
+}
 
 function TagInputField({ currentTags, suggestions, onAddTag, onBlur, hasReachedTagLimit }: TagInputFieldProps) {
   return (
@@ -127,6 +185,7 @@ export const ConfigureWorkflowForm = (props: ConfigureWorkflowFormProps) => {
   const { tags } = useTags();
   const { currentEnvironment } = useEnvironment();
   const { isSyncable, PromoteConfirmModal } = useSyncWorkflow(workflow);
+  const isWorkflowAgentAssignmentEnabled = useFeatureFlag(FeatureFlagsKeysEnum.IS_WORKFLOW_AGENT_ASSIGNMENT_ENABLED);
 
   const { show: showComingSoonBanner } = usePromotionalBanner({
     content: {
@@ -189,18 +248,28 @@ export const ConfigureWorkflowForm = (props: ConfigureWorkflowFormProps) => {
     resolver: standardSchemaResolver(workflowSchema),
     shouldFocusError: false,
   });
+  useCopilotWorkflowFormSync(form, workflow);
 
   const { onBlur, saveForm } = useFormAutosave({
     previousData: workflow,
     form,
     isReadOnly,
-    save: (data) => update(data as UpdateWorkflowDto),
+    save: (data) =>
+      update(data as UpdateWorkflowDto, {
+        onError: (error) => {
+          // Activation blocked by the plan's active workflow limit: flip the switch back
+          if (parseWorkflowLimitError(error)) {
+            form.setValue('active', false);
+          }
+        },
+      }),
     shouldClientValidate: true,
   });
 
   const onPauseWorkflow = (active: boolean) => {
     form.setValue('active', active, { shouldValidate: true, shouldDirty: true });
-    saveForm();
+    // Force the save so re-enabling after a blocked activation is not skipped as a duplicate
+    saveForm({ forceSubmit: true });
   };
 
   function handleExportToCode() {
@@ -741,6 +810,24 @@ export const ConfigureWorkflowForm = (props: ConfigureWorkflowFormProps) => {
               />
             )}
           />
+          {isWorkflowAgentAssignmentEnabled ? (
+            <div className="border-t border-stroke-weak">
+              <SetupRow
+                to={ROUTES.EDIT_WORKFLOW_AGENT}
+                title="Send & reply via agent"
+                tooltipContent="Assign an agent so this workflow can send through the agent's connected channels and route replies back automatically."
+                showSetupLabel={!workflow.agent?.identifier}
+                description={
+                  workflow.agent?.identifier ? (
+                    <WorkflowAgentAssignmentSummary agentIdentifier={workflow.agent.identifier} />
+                  ) : (
+                    'Let your user reply and continue with an agent'
+                  )
+                }
+                className="px-3 py-4 transition-colors hover:bg-bg-weak"
+              />
+            </div>
+          ) : null}
         </SidebarContent>
         <Separator />
       </motion.div>

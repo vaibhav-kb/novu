@@ -6,14 +6,22 @@ import {
   FeatureFlagsService,
   GetSubscriberSchedule,
   GetSubscriberScheduleCommand,
+  getEffectiveJobOverrides,
+  getEffectiveJobPayload,
   getJobDigest,
   InMemoryLRUCacheService,
   InMemoryLRUCacheStore,
   Instrument,
   InstrumentUsecase,
+  isRetryableWebhookFilterError,
+  NotificationPayloadService,
   PinoLogger,
   StepRunRepository,
+  StepRunV2Writer,
+  StepTemplateHydrationService,
+  StepTemplateHydrationStatus,
   StorageHelperService,
+  type WorkflowForTrace,
   WorkflowRunService,
   WorkflowRunStatusEnum,
 } from '@novu/application-generic';
@@ -24,6 +32,8 @@ import {
   NotificationRepository,
   NotificationTemplateEntity,
   NotificationTemplateRepository,
+  RUNNING_CLAIM_RENEW_INTERVAL_MS,
+  SubscriberEntity,
   SubscriberRepository,
 } from '@novu/dal';
 import {
@@ -36,7 +46,7 @@ import {
 import { setUser } from '@sentry/node';
 import { differenceInMilliseconds } from 'date-fns';
 import { formatInTimeZone } from 'date-fns-tz';
-import { EXCEPTION_MESSAGE_ON_WEBHOOK_FILTER, PlatformException, shouldHaltOnStepFailure } from '../../../shared/utils';
+import { PlatformException, shouldHaltOnStepFailure } from '../../../shared/utils';
 import { AddJob } from '../add-job';
 import { PartialNotificationEntity } from '../add-job/add-job.command';
 import { ExecuteBridgeJob, ExecuteBridgeJobCommand } from '../execute-bridge-job';
@@ -66,6 +76,7 @@ export class RunJob {
     private storageHelperService: StorageHelperService,
     private notificationRepository: NotificationRepository,
     private notificationTemplateRepository: NotificationTemplateRepository,
+    private stepTemplateHydrationService: StepTemplateHydrationService,
     private processUnsnoozeJob: ProcessUnsnoozeJob,
     private stepRunRepository: StepRunRepository,
     private workflowRunService: WorkflowRunService,
@@ -75,12 +86,15 @@ export class RunJob {
     private subscriberRepository: SubscriberRepository,
     private featureFlagsService: FeatureFlagsService,
     private executeBridgeJob: ExecuteBridgeJob,
-    private inMemoryLRUCacheService: InMemoryLRUCacheService
+    private inMemoryLRUCacheService: InMemoryLRUCacheService,
+    private notificationPayloadService: NotificationPayloadService,
+    private stepRunV2Writer: StepRunV2Writer
   ) {
     this.logger.setContext(this.constructor.name);
   }
 
   @InstrumentUsecase()
+  // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: Existing job orchestration is outside this change.
   public async execute(command: RunJobCommand): Promise<JobEntity | undefined> {
     setUser({
       id: command.userId,
@@ -88,14 +102,11 @@ export class RunJob {
       environmentId: command.environmentId,
     });
 
-    let job = await this.jobRepository.findOne({ _id: command.jobId, _environmentId: command.environmentId });
+    let job =
+      command.job ?? (await this.jobRepository.findOne({ _id: command.jobId, _environmentId: command.environmentId }));
     if (!job) {
       throw new PlatformException(`Job with id ${command.jobId} not found`);
     }
-
-    await this.stepRunRepository.create(job, {
-      status: JobStatusEnum.RUNNING,
-    });
 
     this.assignLogger(job);
 
@@ -106,6 +117,7 @@ export class RunJob {
       await this.stepRunRepository.create(job, {
         status: JobStatusEnum.CANCELED,
       });
+      this.stepRunV2Writer.write(job);
 
       // Update workflow run delivery lifecycle after job cancellation
       await this.conditionallyUpdateDeliveryLifecycle(job, WorkflowRunStatusEnum.COMPLETED, undefined, null);
@@ -117,6 +129,24 @@ export class RunJob {
       job = this.assignNewDigestExecutor(activeDigestFollower);
       this.assignLogger(job);
     }
+
+    const claimed = await this.jobRepository.claimAsRunning(job._environmentId, job._id);
+    if (!claimed) {
+      this.logger.info(
+        { nv: { jobId: job._id, currentStatus: job.status } },
+        'Skipping job: could not atomically claim (freshly running, completed, or canceled by another worker)'
+      );
+
+      await this.resumeChainIfStrandedAfterCompletion(job);
+
+      return;
+    }
+    job = claimed;
+
+    await this.stepRunRepository.create(job, {
+      status: JobStatusEnum.RUNNING,
+    });
+    this.stepRunV2Writer.write(claimed);
 
     nr.addCustomAttributes({
       transactionId: job.transactionId,
@@ -131,70 +161,86 @@ export class RunJob {
     let error: Error | undefined;
     let notification: PartialNotificationEntity | null = null;
 
+    /*
+     * Heartbeat: keep the RUNNING claim's lease fresh while this worker is
+     * alive, so a slow-but-healthy execution that outlives the SQS visibility
+     * timeout / BullMQ lock cannot be reclaimed by a redelivered message and
+     * run twice. A stale lease then always means the claiming worker died.
+     *
+     * Created immediately before the try block — nothing throwable may sit
+     * between here and the `finally` that clears it, or a failure would leak
+     * the interval and renew the claim forever.
+     */
+    const claimHeartbeat = setInterval(() => {
+      this.jobRepository.renewRunningClaim(claimed._environmentId, claimed._id).catch((renewError: unknown) => {
+        this.logger.warn({ err: renewError, nv: { jobId: claimed._id } }, 'Failed to renew running claim lease');
+      });
+    }, RUNNING_CLAIM_RENEW_INTERVAL_MS);
+    claimHeartbeat.unref();
+
     try {
-      notification = await this.notificationRepository.findOne(
-        {
-          _id: job._notificationId,
-          _environmentId: job._environmentId,
-        },
-        {
-          _id: 1,
-          _templateId: 1,
-          _organizationId: 1,
-          _environmentId: 1,
-          _subscriberId: 1,
-          transactionId: 1,
-          channels: 1,
-          to: 1,
-          payload: 1,
-          controls: 1,
-          topics: 1,
-          _digestedNotificationId: 1,
-          createdAt: 1,
-          severity: 1,
-          critical: 1,
-          contextKeys: 1,
-          tags: 1,
-        }
-      );
+      notification = await this.findNotification(job);
 
       if (!notification) {
         throw new PlatformException(`Notification with id ${job._notificationId} not found`);
       }
 
-      const workflow = await this.getWorkflow(
-        job._templateId,
-        job._environmentId,
-        job._organizationId,
-        job.payload?.__source
+      const { isPayloadDedupEnabled, digestEvents } = await this.notificationPayloadService.prepareJobExecutionPayload(
+        job,
+        notification
       );
+      // Overrides-dedup: hydrated in memory only, never written back to the job.
+      job.overrides = getEffectiveJobOverrides(job, notification);
 
-      const schedule = await this.getSubscriberSchedule.execute(
-        GetSubscriberScheduleCommand.create({
-          environmentId: job._environmentId,
-          organizationId: job._organizationId,
-          _subscriberId: job._subscriberId,
-          contextKeys: job.contextKeys,
-        })
-      );
+      // Purely stateless jobs have no persisted workflow id. Synced workflows
+      // triggered with an override `bridgeUrl` still have `_templateId`, but
+      // step content comes from the bridge (`job.step.bridgeUrl`) — hydration
+      // skips those stubs; every downstream consumer tolerates either shape.
+      const workflow = job._templateId
+        ? await this.getWorkflow(job._templateId, job._environmentId, job._organizationId, job.payload?.__source)
+        : undefined;
 
-      const subscriber = await this.subscriberRepository.findOne(
-        {
+      nr.addCustomAttributes({
+        workflow: workflow?.name ?? job.identifier,
+      });
+
+      // Restore a lean step's full template up front (in memory only — never
+      // written back) so every downstream consumer sees it (the
+      // extend-to-schedule bridge call below and SendMessage). No-op for
+      // full-snapshot / stateless jobs; the UNRESOLVED outcome is enforced
+      // later, only for render-bound jobs.
+      const stepTemplateHydration = await this.stepTemplateHydrationService.hydrateJobStep(job, workflow);
+
+      /*
+       * Both reads are reused by SendMessage: the global preference feeds the channel
+       * preference evaluation and the subscriber feeds rendering, so neither is read twice.
+       * The subscriber is read from the primary because the trigger may have just upserted it.
+       */
+      const [subscriberGlobalPreference, subscriber] = await Promise.all([
+        this.getSubscriberSchedule.getSubscriberGlobalPreference(
+          GetSubscriberScheduleCommand.create({
+            environmentId: job._environmentId,
+            organizationId: job._organizationId,
+            _subscriberId: job._subscriberId,
+            contextKeys: job.contextKeys,
+          })
+        ),
+        this.subscriberRepository.findOne({
           _id: job._subscriberId,
           _environmentId: job._environmentId,
           _organizationId: job._organizationId,
-        },
-        'timezone',
-        { readPreference: 'secondaryPreferred' }
-      );
+        }),
+      ]);
+      const schedule = subscriberGlobalPreference?.schedule;
       const timezone = subscriber?.timezone;
+      const isJobSubscriber = !!subscriber && subscriber.subscriberId === job.subscriberId;
       const isOutsideSubscriberSchedule = schedule?.isEnabled
         ? !isWithinSchedule(schedule, new Date(), timezone)
         : false;
 
       if (
         isOutsideSubscriberSchedule &&
-        (await this.shouldExtendToSubscriberSchedule(job, notification.critical ?? false, workflow))
+        (await this.shouldExtendToSubscriberSchedule(job, notification.critical ?? false, subscriber, workflow))
       ) {
         this.logger.info(
           {
@@ -223,11 +269,16 @@ export class RunJob {
           "The step was skipped as it fell outside the subscriber's schedule"
         );
 
-        await this.jobRepository.updateStatus(job._environmentId, job._id, JobStatusEnum.CANCELED);
+        const outsideScheduleCanceledJob = await this.jobRepository.updateStatus(
+          job._environmentId,
+          job._id,
+          JobStatusEnum.CANCELED
+        );
 
         await this.stepRunRepository.create(job, {
           status: JobStatusEnum.CANCELED,
         });
+        this.stepRunV2Writer.write(outsideScheduleCanceledJob);
 
         await this.createExecutionDetails.execute(
           CreateExecutionDetailsCommand.create({
@@ -251,8 +302,6 @@ export class RunJob {
         return;
       }
 
-      await this.jobRepository.updateStatus(job._environmentId, job._id, JobStatusEnum.RUNNING);
-
       await this.storageHelperService.getAttachments(job.payload?.attachments);
 
       if (this.isUnsnoozeJob(job)) {
@@ -265,6 +314,12 @@ export class RunJob {
         );
 
         return;
+      }
+
+      // A render-bound job whose lean template could not be resolved anywhere
+      // cannot produce a message — fail it before dispatch.
+      if (stepTemplateHydration === StepTemplateHydrationStatus.UNRESOLVED) {
+        await this.failUnresolvedStepTemplate(job);
       }
 
       const sendMessageResult = await this.sendMessage.execute(
@@ -283,13 +338,19 @@ export class RunJob {
           // backward compatibility - ternary needed to be removed once the queue renewed
           _subscriberId: job._subscriberId ? job._subscriberId : job.subscriberId,
           jobId: job._id,
-          events: job.digest?.events,
+          events: digestEvents,
+          isPayloadDedupEnabled,
           job,
           tags: notification.tags || [],
           severity: notification.severity,
           statelessPreferences: job.preferences,
           contextKeys: job.contextKeys || [],
           workflow,
+          /*
+           * Handed over only when the lookup by internal id resolved the job's subscriber
+           * (legacy jobs may lack `_subscriberId`); otherwise SendMessage reads both itself.
+           */
+          ...(isJobSubscriber && { subscriber, subscriberGlobalPreference }),
         })
       );
 
@@ -297,16 +358,21 @@ export class RunJob {
       job = sendMessageResult.job ?? job;
 
       if (sendMessageResult.status === 'success') {
-        await this.jobRepository.updateStatus(job._environmentId, job._id, JobStatusEnum.COMPLETED);
+        const completedJob = await this.jobRepository.updateStatus(
+          job._environmentId,
+          job._id,
+          JobStatusEnum.COMPLETED
+        );
 
         await this.stepRunRepository.create(job, {
           status: JobStatusEnum.COMPLETED,
         });
+        this.stepRunV2Writer.write(completedJob);
 
         // Update workflow run delivery lifecycle after successful step completion
         await this.conditionallyUpdateDeliveryLifecycle(job, WorkflowRunStatusEnum.PROCESSING, workflow, notification);
       } else if (sendMessageResult.status === 'failed') {
-        await this.jobRepository.update(
+        const failedJob = await this.jobRepository.findOneAndUpdate(
           {
             _environmentId: job._environmentId,
             _id: job._id,
@@ -316,7 +382,8 @@ export class RunJob {
               status: JobStatusEnum.FAILED,
               error: sendMessageResult.errorMessage,
             },
-          }
+          },
+          { new: true }
         );
 
         await this.stepRunRepository.create(job, {
@@ -324,6 +391,7 @@ export class RunJob {
           errorCode: 'send_message_failed',
           errorMessage: sendMessageResult.errorMessage,
         });
+        this.stepRunV2Writer.write(failedJob);
 
         // Update delivery lifecycle only — use PROCESSING so the workflow status trace
         // is not emitted here. The finally block handles the single COMPLETED emission.
@@ -341,6 +409,7 @@ export class RunJob {
 
             if (cancelledJobs.length > 0) {
               await this.stepRunRepository.createMany(cancelledJobs, { status: JobStatusEnum.CANCELED });
+              this.writeCanceledJobs(cancelledJobs);
               await this.createCanceledExecutionDetails(cancelledJobs);
             }
           } catch (cancellationError: unknown) {
@@ -351,7 +420,7 @@ export class RunJob {
           }
         }
       } else if (sendMessageResult.status === SendMessageStatus.SKIPPED) {
-        await this.jobRepository.updateStatus(
+        const skippedSendJob = await this.jobRepository.updateStatus(
           job._environmentId,
           job._id,
           JobStatusEnum.CANCELED,
@@ -360,6 +429,7 @@ export class RunJob {
         await this.stepRunRepository.create(job, {
           status: JobStatusEnum.CANCELED,
         });
+        this.stepRunV2Writer.write(skippedSendJob);
 
         // Update workflow run delivery lifecycle after step skip/cancellation
         await this.conditionallyUpdateDeliveryLifecycle(job, WorkflowRunStatusEnum.PROCESSING, workflow, notification);
@@ -383,6 +453,7 @@ export class RunJob {
 
           if (cancelledJobs.length > 0) {
             await this.stepRunRepository.createMany(cancelledJobs, { status: JobStatusEnum.CANCELED });
+            this.writeCanceledJobs(cancelledJobs);
             await this.createCanceledExecutionDetails(cancelledJobs);
           }
         } catch (cancellationError: unknown) {
@@ -396,8 +467,14 @@ export class RunJob {
       if (shouldHaltOnStepFailure(job) || this.shouldBackoff(error)) {
         shouldQueueNextJob = false;
       }
+
+      if (this.shouldBackoff(error)) {
+        const releasedJob = await this.jobRepository.releaseRunningClaim(job._environmentId, job._id);
+        this.stepRunV2Writer.write(releasedJob);
+      }
       throw caughtError;
     } finally {
+      clearInterval(claimHeartbeat);
       if (shouldQueueNextJob && !isJobExtendedToSubscriberSchedule) {
         await this.tryQueueNextJobs(job, notification, !!error);
       } else if (!isJobExtendedToSubscriberSchedule && !error) {
@@ -412,11 +489,87 @@ export class RunJob {
           _subscriberId: job._subscriberId,
           notification,
           currentJob: { type: job.type, _id: job._id },
+          workflow: this.buildStatelessWorkflowForRuns(job),
         });
         // Remove the attachments if the job should not be queued
-        await this.storageHelperService.deleteAttachments(job.payload?.attachments);
+        await this.deleteChainAttachments(job, notification);
       }
     }
+  }
+
+  @Instrument()
+  private async findNotification(job: JobEntity): Promise<PartialNotificationEntity | null> {
+    return this.notificationRepository.findOne(
+      {
+        _id: job._notificationId,
+        _environmentId: job._environmentId,
+      },
+      {
+        _id: 1,
+        _templateId: 1,
+        _organizationId: 1,
+        _environmentId: 1,
+        _subscriberId: 1,
+        transactionId: 1,
+        channels: 1,
+        to: 1,
+        payload: 1,
+        overrides: 1,
+        controls: 1,
+        topics: 1,
+        _digestedNotificationId: 1,
+        createdAt: 1,
+        severity: 1,
+        critical: 1,
+        contextKeys: 1,
+        tags: 1,
+      }
+    );
+  }
+
+  /**
+   * If a completed job still has a stranded child, resume the chain. Two crash
+   * windows leave a child stranded:
+   * - PENDING child: the worker died after COMPLETED but before claiming the child.
+   * - stale QUEUED child: the worker died after claimNextChildAsQueued but before
+   *   AddJob enqueued it, so the child has no queue message. Staleness (lease TTL)
+   *   distinguishes this from a child whose AddJob is still in flight; releasing it
+   *   back to PENDING funnels both windows through the same recovery path.
+   * No-op when there is no stranded child.
+   */
+  @Instrument()
+  private async resumeChainIfStrandedAfterCompletion(job: JobEntity): Promise<void> {
+    const currentJob = await this.jobRepository.findOne({ _id: job._id, _environmentId: job._environmentId }, 'status');
+    if (currentJob?.status !== JobStatusEnum.COMPLETED) {
+      return;
+    }
+
+    const pendingChild = await this.jobRepository.findOne(
+      {
+        _environmentId: job._environmentId,
+        _parentId: job._id,
+        status: JobStatusEnum.PENDING,
+      },
+      '_id'
+    );
+    const releasedChild = pendingChild
+      ? null
+      : await this.jobRepository.releaseStaleQueuedChildToPending(job._environmentId, job._id);
+    this.stepRunV2Writer.write(releasedChild);
+
+    const strandedChild = pendingChild ?? releasedChild;
+    if (!strandedChild) {
+      return;
+    }
+
+    this.logger.info(
+      { nv: { jobId: job._id, strandedChildJobId: strandedChild._id } },
+      'Redelivered completed job still has a stranded child: resuming the workflow chain'
+    );
+
+    const notification = await this.findNotification(job);
+
+    await this.tryQueueNextJobs(job, notification);
   }
 
   @Instrument()
@@ -448,6 +601,34 @@ export class RunJob {
     return workflow;
   }
 
+  /**
+   * A lean channel step whose message template is gone everywhere (live
+   * workflow, direct lookup, and soft-deleted) cannot render — record the
+   * failure and abort, consistent with the job's other lifecycle details.
+   */
+  private async failUnresolvedStepTemplate(job: JobEntity): Promise<never> {
+    await this.createExecutionDetails.execute(
+      CreateExecutionDetailsCommand.create({
+        ...CreateExecutionDetailsCommand.getDetailsFromJob(job),
+        detail: DetailEnum.MESSAGE_CONTENT_NOT_GENERATED,
+        source: ExecutionDetailsSourceEnum.INTERNAL,
+        status: ExecutionDetailsStatusEnum.FAILED,
+        isTest: false,
+        isRetry: false,
+        raw: JSON.stringify({
+          error: 'Message template for the step could not be resolved for rendering',
+          messageTemplateId: job.step._templateId,
+          stepId: job.step.stepId,
+          type: job.step.template?.type,
+        }),
+      })
+    );
+
+    throw new PlatformException(
+      `Message template ${job.step._templateId} for job ${job._id} could not be resolved while hydrating the step`
+    );
+  }
+
   private isUnsnoozeJob(job: JobEntity) {
     return job.type === StepTypeEnum.IN_APP && job.delay && job.payload?.unsnooze;
   }
@@ -461,6 +642,7 @@ export class RunJob {
    *   ends (no next job), we skip creating the status trace here and let setJobAsFailed handle it
    *   to avoid duplicate traces and ensure correct error status.
    */
+  // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: Existing chain-queueing logic is outside this change.
   private async tryQueueNextJobs(
     job: JobEntity,
     notification?: PartialNotificationEntity | null,
@@ -480,10 +662,8 @@ export class RunJob {
           return;
         }
 
-        nextJob = await this.jobRepository.findOne({
-          _environmentId: currentJob._environmentId,
-          _parentId: currentJob._id,
-        });
+        nextJob = await this.jobRepository.claimNextChildAsQueued(currentJob._environmentId, currentJob._id);
+        this.stepRunV2Writer.write(nextJob);
 
         if (!nextJob) {
           if (!hasCurrentJobError) {
@@ -497,6 +677,15 @@ export class RunJob {
               notification,
               currentJob: { type: currentJob.type, _id: currentJob._id },
             });
+
+            /*
+             * The chain is finished, so no later step needs the stored
+             * attachments anymore. Cleaned up from the executed job rather than
+             * the chain cursor, which may be a skipped tail step whose payload
+             * was never hydrated. Skipped when the current job errored, so its
+             * retries still find the files.
+             */
+            await this.deleteChainAttachments(job, notification);
           }
 
           return;
@@ -512,18 +701,20 @@ export class RunJob {
         });
 
         if (addJobResult.stepStatus === JobStatusEnum.SKIPPED) {
-          await this.jobRepository.updateOne(
+          const skippedJob = await this.jobRepository.findOneAndUpdate(
             {
               _id: nextJob._id,
               _environmentId: nextJob._environmentId,
               _organizationId: nextJob._organizationId,
             },
-            { $set: { status: JobStatusEnum.SKIPPED } }
+            { $set: { status: JobStatusEnum.SKIPPED } },
+            { new: true }
           );
 
           await this.stepRunRepository.create(nextJob, {
             status: JobStatusEnum.SKIPPED,
           });
+          this.stepRunV2Writer.write(skippedJob);
 
           await this.createExecutionDetails.execute(
             CreateExecutionDetailsCommand.create({
@@ -610,6 +801,7 @@ export class RunJob {
 
             if (cancelledJobs.length > 0) {
               await this.stepRunRepository.createMany(cancelledJobs, { status: JobStatusEnum.CANCELED });
+              this.writeCanceledJobs(cancelledJobs);
               await this.createCanceledExecutionDetails(cancelledJobs);
             }
           } catch (cancellationError: unknown) {
@@ -618,6 +810,11 @@ export class RunJob {
               'Failed to cancel pending jobs after next job failure'
             );
           }
+
+          // The remaining steps were just cancelled, so this chain is over and
+          // nothing will read the attachments again. The retryable case below
+          // deliberately keeps them for the retry.
+          await this.deleteChainAttachments(job, notification);
         }
 
         if (shouldHaltOnStepFailure(nextJob) || this.shouldBackoff(error as Error)) {
@@ -625,12 +822,42 @@ export class RunJob {
         }
 
         currentJob = nextJob;
-      } finally {
-        if (nextJob) {
-          await this.storageHelperService.deleteAttachments(nextJob.payload?.attachments);
-        }
       }
     }
+  }
+
+  /**
+   * Deletes the trigger attachments of a finished workflow chain. Under
+   * payload-dedup the payload lives on the parent notification when the job
+   * carries none.
+   *
+   * Best-effort by design: the job and the workflow run are already marked
+   * completed by the time this runs, so a storage failure must not escape and
+   * push the chain down a failure path that would rewrite that state.
+   */
+  private async deleteChainAttachments(job: JobEntity, notification?: PartialNotificationEntity | null): Promise<void> {
+    // Left as a local: writing it back would put a payload on a job that
+    // payload-dedup deliberately persists without one.
+    const payload: JobEntity['payload'] = getEffectiveJobPayload(job, notification);
+
+    try {
+      await this.storageHelperService.deleteAttachments(payload?.attachments);
+    } catch (error: unknown) {
+      this.logger.warn(
+        { err: error, nv: { jobId: job._id, transactionId: job.transactionId } },
+        'Failed to delete the attachments of a finished workflow chain'
+      );
+    }
+  }
+
+  private writeCanceledJobs(cancelledJobs: JobEntity[]): void {
+    const [firstJob] = cancelledJobs;
+
+    this.stepRunV2Writer.writeByIds({
+      environmentId: firstJob._environmentId,
+      organizationId: firstJob._organizationId,
+      jobIds: cancelledJobs.map((cancelledJob) => cancelledJob._id),
+    });
   }
 
   private async createCanceledExecutionDetails(cancelledJobs: JobEntity[]): Promise<void> {
@@ -651,11 +878,10 @@ export class RunJob {
   private assignLogger(job: JobEntity) {
     try {
       if (this.logger) {
+        // The standard worker binds the environment and organization ids when the job starts.
         this.logger.assign({
           transactionId: job.transactionId,
           jobId: job._id,
-          environmentId: job._environmentId,
-          organizationId: job._organizationId,
         });
       }
     } catch (e) {
@@ -712,14 +938,21 @@ export class RunJob {
     };
 
     if (digestKey && digestValue) {
-      jobQuery[`payload.${digestKey}`] = digestValue;
+      // Payload-dedup jobs persist `digest.digestValue`; legacy digest jobs
+      // (created before it was persisted) still carry the value in the trigger
+      // payload, so fall back to matching it there. Without this, a canceled
+      // legacy delayed digest wouldn't find its follower and the chain stalls.
+      (jobQuery as Record<string, unknown>).$or = [
+        { 'digest.digestValue': digestValue },
+        { [`payload.${digestKey}`]: digestValue },
+      ];
     }
 
     return await this.jobRepository.findOne(jobQuery);
   }
 
   public shouldBackoff(error: Error): boolean {
-    return error?.message?.includes(EXCEPTION_MESSAGE_ON_WEBHOOK_FILTER);
+    return isRetryableWebhookFilterError(error);
   }
 
   /**
@@ -813,7 +1046,9 @@ export class RunJob {
       defaultValue: false,
     });
 
-    if (isTransitionEnabled) {
+    // Stateless (bridge-URL) jobs have no persisted workflow to analyze —
+    // skip the last-step/action-step optimizations and update unconditionally.
+    if (isTransitionEnabled && job._templateId) {
       const workflowWithSteps: SelectedWorkflowFields | null =
         workflow ??
         (await this.notificationTemplateRepository.findOne(
@@ -858,7 +1093,24 @@ export class RunJob {
       _subscriberId: job._subscriberId,
       notification,
       currentJob: { type: job.type, _id: job._id },
+      workflow: workflow ?? this.buildStatelessWorkflowForRuns(job),
     });
+  }
+
+  /**
+   * Stateless (bridge-URL) jobs have no notification template in Mongo, which
+   * the workflow-run analytics need for name/trigger metadata. Derive them
+   * from the job so local-mode runs still resolve in the activity feed.
+   */
+  private buildStatelessWorkflowForRuns(job: JobEntity): WorkflowForTrace | undefined {
+    if (job._templateId) {
+      return undefined;
+    }
+
+    return {
+      name: job.identifier,
+      triggers: [{ identifier: job.identifier }],
+    };
   }
 
   private shouldSkipScheduleCheck(job: JobEntity, critical: boolean | undefined): boolean {
@@ -881,10 +1133,16 @@ export class RunJob {
   private async shouldExtendToSubscriberSchedule(
     job: JobEntity,
     critical: boolean,
+    subscriber: SubscriberEntity | null,
     workflow?: NotificationTemplateEntity
   ): Promise<boolean> {
     // should only extend to schedule for delay and digest when the workflow is not critical
     if ((job.type === StepTypeEnum.DELAY || job.type === StepTypeEnum.DIGEST) && !critical) {
+      /*
+       * Send the same payload and subscriber the step's bridge call in AddJob sends: the
+       * framework validates the payload against the workflow's `payloadSchema` before it
+       * runs the step, so an empty payload fails any schema with a required field.
+       */
       const bridgeResponse = await this.executeBridgeJob.execute(
         ExecuteBridgeJobCommand.create({
           environmentId: job._environmentId,
@@ -893,7 +1151,10 @@ export class RunJob {
           identifier: job.identifier,
           jobId: job._id,
           job: job,
-          variables: {},
+          variables: {
+            payload: job.payload,
+            ...(subscriber && { subscriber }),
+          },
           workflow,
         })
       );
@@ -953,6 +1214,7 @@ export class RunJob {
         $set: {
           scheduleExtensionsCount: currentExtensions + 1,
           status: JobStatusEnum.DELAYED,
+          waitUntil: nextAvailableTime.toISOString(),
         },
       }
     );
@@ -969,6 +1231,7 @@ export class RunJob {
     await this.stepRunRepository.create(updatedJob, {
       status: JobStatusEnum.DELAYED,
     });
+    this.stepRunV2Writer.write(updatedJob);
 
     await this.createExecutionDetails.execute(
       CreateExecutionDetailsCommand.create({

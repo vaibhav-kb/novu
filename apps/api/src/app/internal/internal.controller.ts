@@ -1,15 +1,14 @@
-import { Body, Controller, HttpCode, HttpStatus, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, HttpStatus, Post, UseGuards } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
 import { ApiExcludeController } from '@nestjs/swagger';
 import { SubscriberSession } from '../shared/framework/user.decorator';
-import { SchedulerCallbackRequestDto, SchedulerCallbackResponseDto } from './dtos/scheduler-callback.dto';
+import { SubscriberTokensRequirement } from '../shared/services/subscriber-tokens-requirement.service';
 import {
   UpdateSubscriberOnlineStateRequestDto,
   UpdateSubscriberOnlineStateResponseDto,
 } from './dtos/subscriber-online-state.dto';
-import { InternalCallbackGuard } from './guards/internal-callback.guard';
-import { HandleSchedulerCallbackCommand } from './usecases/handle-scheduler-callback/handle-scheduler-callback.command';
-import { HandleSchedulerCallback } from './usecases/handle-scheduler-callback/handle-scheduler-callback.usecase';
+import { StatelessSubscriberSession, SUBSCRIBER_JWT_STATELESS_STRATEGY } from './subscriber-jwt-stateless.strategy';
+import { SubscriberPresenceAuthGuard } from './subscriber-presence-auth.guard';
 import { UpdateSubscriberOnlineStateCommand } from './usecases/update-subscriber-online-state/update-subscriber-online-state.command';
 import { UpdateSubscriberOnlineState } from './usecases/update-subscriber-online-state/update-subscriber-online-state.usecase';
 
@@ -18,15 +17,29 @@ import { UpdateSubscriberOnlineState } from './usecases/update-subscriber-online
 export class InternalController {
   constructor(
     private readonly updateSubscriberOnlineStateUsecase: UpdateSubscriberOnlineState,
-    private readonly handleSchedulerCallbackUsecase: HandleSchedulerCallback
+    private readonly subscriberTokensRequirement: SubscriberTokensRequirement
   ) {}
 
+  @Get('/subscriber-tokens-requirement')
+  @UseGuards(AuthGuard(SUBSCRIBER_JWT_STATELESS_STRATEGY))
+  async getSubscriberTokensRequirement(
+    @SubscriberSession() subscriberSession: StatelessSubscriberSession
+  ): Promise<{ required: boolean }> {
+    const required = await this.subscriberTokensRequirement.isRequired({
+      organizationId: subscriberSession._organizationId,
+      environmentId: subscriberSession._environmentId,
+    });
+
+    return { required };
+  }
+
   @Post('/subscriber-online-state')
-  @UseGuards(AuthGuard('subscriberJwt'))
+  // Stateless guard: called on every socket connect/disconnect, so it must not load the subscriber
+  @UseGuards(SubscriberPresenceAuthGuard)
   @HttpCode(HttpStatus.OK)
   async updateSubscriberOnlineState(
     @Body() body: UpdateSubscriberOnlineStateRequestDto,
-    @SubscriberSession() subscriberSession: SubscriberSession
+    @SubscriberSession() subscriberSession: StatelessSubscriberSession
   ): Promise<UpdateSubscriberOnlineStateResponseDto> {
     const command = UpdateSubscriberOnlineStateCommand.create({
       subscriberId: subscriberSession.subscriberId,
@@ -36,18 +49,5 @@ export class InternalController {
     });
 
     return await this.updateSubscriberOnlineStateUsecase.execute(command);
-  }
-
-  @Post('/scheduler/callback')
-  @UseGuards(InternalCallbackGuard)
-  @HttpCode(HttpStatus.OK)
-  async handleSchedulerCallback(@Body() body: SchedulerCallbackRequestDto): Promise<SchedulerCallbackResponseDto> {
-    const command = HandleSchedulerCallbackCommand.create({
-      jobId: body.jobId,
-      mode: body.mode,
-      data: body.data,
-    });
-
-    return await this.handleSchedulerCallbackUsecase.execute(command);
   }
 }

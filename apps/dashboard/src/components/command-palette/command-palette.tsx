@@ -1,5 +1,5 @@
 import { useCommandState } from 'cmdk';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   RiArrowDownLine,
   RiArrowUpLine,
@@ -16,15 +16,18 @@ import {
   RiSparklingLine,
   RiUserLine,
 } from 'react-icons/ri';
-import { useAiDrawer } from '@/components/ai-drawer';
+import { useCopilotEntry } from '@/components/copilot-web-chat';
+import { useHelpPanel } from '@/components/help-panel';
 import { IS_AI_FEATURES_ENABLED } from '@/config';
 import { useTelemetry } from '@/hooks/use-telemetry';
+import { openMintlifyAssistant } from '@/utils/mintlify-assistant';
 import { TelemetryEvent } from '@/utils/telemetry';
 import { cn } from '@/utils/ui';
 import { Button } from '../primitives/button';
-import { Kbd } from '../primitives/kbd';
+import { IconCmd, Kbd } from '../primitives/kbd';
 import * as CommandMenu from './command-menu';
 import { CommandCategory, Command as CommandType } from './command-types';
+import { stripAskCopilotPrefix } from './copilot-prefill';
 import { useCommandPalette } from './hooks/use-command-palette';
 import { useCommandRegistry } from './hooks/use-command-registry';
 
@@ -66,6 +69,8 @@ const getCategoryActionLabel = (category: CommandCategory | undefined, value: st
 
   if (value.includes('Ask AI')) {
     return 'Ask AI';
+  } else if (value.includes('Ask Copilot')) {
+    return 'Ask Copilot';
   } else if (!category) {
     return 'Open Command';
   }
@@ -105,14 +110,17 @@ function CommandFooter({ commands }: { commands: CommandType[] }) {
 
 export function CommandPalette() {
   const { isOpen, closeCommandPalette } = useCommandPalette();
-  const { openAiDrawer } = useAiDrawer();
+  const { closeHelpPanel } = useHelpPanel();
   const track = useTelemetry();
   const [search, setSearch] = useState('');
   const commandGroups = useCommandRegistry(search);
+  const openCopilot = useCopilotEntry();
+  const pendingCopilotPrefillRef = useRef<string | undefined>(undefined);
+  const copilotPrompt = stripAskCopilotPrefix(search);
 
   // Create a flat list of all commands for easy lookup
   const allCommands = commandGroups.flatMap((group) => group.commands);
-  const hasInkeep = IS_AI_FEATURES_ENABLED && !!import.meta.env.VITE_INKEEP_API_KEY;
+  const showDocsAssistant = IS_AI_FEATURES_ENABLED;
 
   // Reset search when dialog closes
   useEffect(() => {
@@ -121,16 +129,43 @@ export function CommandPalette() {
     }
   }, [isOpen]);
 
-  const openAiDrawerWithQuery = useCallback(() => {
+  const openAskAiWithQuery = useCallback(() => {
     track(TelemetryEvent.COMMAND_PALETTE_COMMAND_SELECTED, {
       commandId: 'help-ai-search',
       commandLabel: `Ask AI "${search}"`,
       commandCategory: 'help',
     });
 
-    openAiDrawer(search);
     closeCommandPalette();
-  }, [search, openAiDrawer, closeCommandPalette, track]);
+    closeHelpPanel();
+    void openMintlifyAssistant({ source: 'command-palette', query: search });
+  }, [search, closeCommandPalette, closeHelpPanel, track]);
+
+  const openCopilotWithQuery = useCallback(() => {
+    if (!openCopilot) return;
+
+    track(TelemetryEvent.COMMAND_PALETTE_COMMAND_SELECTED, {
+      commandId: 'copilot-ask',
+      commandLabel: 'Ask Copilot',
+      commandCategory: 'help',
+    });
+
+    pendingCopilotPrefillRef.current = copilotPrompt;
+    closeCommandPalette();
+  }, [openCopilot, copilotPrompt, closeCommandPalette, track]);
+
+  // Opens the Copilot once the dialog has released focus, so the composer is not stolen back.
+  const handleCloseAutoFocus = useCallback(
+    (event: Event) => {
+      const prefill = pendingCopilotPrefillRef.current;
+      if (prefill === undefined) return;
+
+      event.preventDefault();
+      pendingCopilotPrefillRef.current = undefined;
+      openCopilot?.({ prefill });
+    },
+    [openCopilot]
+  );
 
   const executeCommand = useCallback(
     async (command: CommandType) => {
@@ -155,7 +190,7 @@ export function CommandPalette() {
   );
 
   return (
-    <CommandMenu.Dialog open={isOpen} onOpenChange={closeCommandPalette}>
+    <CommandMenu.Dialog open={isOpen} onOpenChange={closeCommandPalette} onCloseAutoFocus={handleCloseAutoFocus}>
       <div className="group/cmd-input flex items-center gap-2 p-3 bg-bg-weak">
         <RiSearchLine className={cn('size-5 text-text-soft')} />
         <CommandMenu.Input
@@ -176,6 +211,30 @@ export function CommandPalette() {
       </div>
 
       <CommandMenu.List className="py-0 min-h-[400px]">
+        {/* First, so it is the default pick on the pages where the Copilot is available. */}
+        {openCopilot && (
+          <CommandMenu.Group heading="Copilot" className="px-2.5">
+            <CommandMenu.Item
+              value={`Ask Copilot ${search} copilot ai assistant workflow`}
+              onSelect={openCopilotWithQuery}
+              className="px-1.5 rounded-8"
+            >
+              <div className="flex items-center gap-1.5 flex-1">
+                <CategoryIconWrapper>
+                  <RiSparklingLine />
+                </CategoryIconWrapper>
+                <span className="text-text-sub text-label-sm flex-1 truncate">
+                  {copilotPrompt ? `Ask Copilot "${copilotPrompt}"` : 'Ask Copilot'}
+                </span>
+              </div>
+              <Kbd className="gap-0.5 px-1.5">
+                <IconCmd className="size-2.5" />
+                <span>J</span>
+              </Kbd>
+            </CommandMenu.Item>
+          </CommandMenu.Group>
+        )}
+
         {commandGroups.map((group) => (
           <CommandMenu.Group key={group.category} heading={group.label} className="px-2.5">
             {group.commands.map((command) => {
@@ -207,11 +266,11 @@ export function CommandPalette() {
           </CommandMenu.Group>
         ))}
 
-        {hasInkeep && search.trim() && (
+        {showDocsAssistant && search.trim() && (
           <CommandMenu.Group heading="AI Assistant" className="px-2.5">
             <CommandMenu.Item
               value={`Ask AI ${search} ai assistant help question`}
-              onSelect={openAiDrawerWithQuery}
+              onSelect={openAskAiWithQuery}
               className="px-1.5 rounded-8"
             >
               <div className="flex items-center gap-1.5 flex-1">

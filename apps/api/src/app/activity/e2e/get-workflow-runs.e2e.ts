@@ -4,6 +4,7 @@ import { NotificationEntity, NotificationRepository, NotificationTemplateEntity,
 import { EmailBlockTypeEnum, StepTypeEnum } from '@novu/shared';
 import { SubscribersService, UserSession } from '@novu/testing';
 import { expect } from 'chai';
+import { subDays } from 'date-fns';
 import { sleep } from '../../events/e2e/utils/sleep.util';
 import { initNovuClassSdk } from '../../shared/helpers/e2e/sdk/e2e-sdk.helper';
 import { WorkflowRunStatusDtoEnum } from '../dtos/shared.dto';
@@ -50,6 +51,7 @@ describe('Workflow Runs Filtering & Pagination - GET /v1/activity/workflow-runs 
     transactionId?: string;
     status?: WorkflowRunStatusEnum;
     channels?: StepTypeEnum[];
+    workflow?: NotificationTemplateEntity;
   }) {
     const {
       count,
@@ -58,6 +60,7 @@ describe('Workflow Runs Filtering & Pagination - GET /v1/activity/workflow-runs 
       transactionId,
       status = WorkflowRunStatusEnum.COMPLETED,
       channels = [StepTypeEnum.EMAIL],
+      workflow = template,
     } = options;
 
     const promises: Promise<void>[] = [];
@@ -68,7 +71,7 @@ describe('Workflow Runs Filtering & Pagination - GET /v1/activity/workflow-runs 
       // Create a mock NotificationEntity
       const mockNotification: NotificationEntity = {
         _id: NotificationRepository.createObjectId(),
-        _templateId: template._id,
+        _templateId: workflow._id,
         _environmentId: session.environment._id,
         _organizationId: session.organization._id,
         _subscriberId: subscriber._id,
@@ -83,7 +86,7 @@ describe('Workflow Runs Filtering & Pagination - GET /v1/activity/workflow-runs 
       };
 
       promises.push(
-        workflowRunRepository.create(mockNotification, template, {
+        workflowRunRepository.create(mockNotification, workflow, {
           status,
           userId: session.user._id,
           externalSubscriberId: subscriberId[0],
@@ -153,17 +156,20 @@ describe('Workflow Runs Filtering & Pagination - GET /v1/activity/workflow-runs 
   });
 
   it('should return paginated results with default limit', async () => {
-    // will generate 6 workflow runs with 2 subscribers, total of 12 workflow runs
-    await createMultipleWorkflowRuns({
-      count: 6,
-      workflowId: template.triggers[0].identifier,
-      subscriberId: [subscriber.subscriberId, '123'],
-    });
+    /*
+     * will generate 6 workflow runs with 2 subscribers, total of 12 workflow runs.
+     * A run's created_at is stamped when the worker processes it, so each run finishes before
+     * the next trigger to keep created_at in runNumber order.
+     */
+    for (let runNumber = 1; runNumber <= 6; runNumber += 1) {
+      await novuClient.trigger({
+        workflowId: template.triggers[0].identifier,
+        to: [subscriber.subscriberId, '123'],
+        payload: { runNumber },
+      });
 
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    await session.waitForWorkflowQueueCompletion();
-    await session.waitForStandardQueueCompletion();
-    await session.waitForSubscriberQueueCompletion();
+      await session.waitForJobCompletion(template._id);
+    }
 
     // Force ClickHouse merge to deduplicate workflow runs
     const databaseName = process.env.CLICK_HOUSE_DATABASE || 'test_logs';
@@ -582,21 +588,30 @@ describe('Workflow Runs Filtering & Pagination - GET /v1/activity/workflow-runs 
     }
   });
 
-  it('should support combining multiple filters', async () => {
-    await novuClient.trigger({
-      workflowId: inAppWorkflow.triggers[0].identifier,
-      to: subscriber.subscriberId,
-      payload: { firstName: 'John' },
-    });
+  it('should reject date ranges outside the organization retention period', async () => {
+    await session.testAgent
+      .get('/v1/activity/workflow-runs')
+      .query({
+        createdGte: subDays(new Date(), 31).toISOString(),
+        createdLte: new Date().toISOString(),
+      })
+      .expect(402);
+  });
 
-    await session.waitForWorkflowQueueCompletion();
-    await session.waitForSubscriberQueueCompletion();
+  it('should support combining multiple filters', async () => {
+    await createMultipleWorkflowRunsByDb({
+      count: 1,
+      subscriberId: [subscriber.subscriberId],
+      workflow: inAppWorkflow,
+      status: WorkflowRunStatusEnum.COMPLETED,
+      channels: [StepTypeEnum.IN_APP],
+    });
 
     const { body } = await session.testAgent
       .get('/v1/activity/workflow-runs')
       .query({
         workflowIds: [inAppWorkflow._id],
-        subscriberIds: subscriber.subscriberId,
+        subscriberIds: [subscriber.subscriberId],
         statuses: [WorkflowRunStatusDtoEnum.COMPLETED],
         limit: 10,
       })

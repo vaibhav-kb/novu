@@ -10,9 +10,10 @@ export interface IDiffSummary {
 
 export interface IUserInfo {
   _id: string;
-  firstName: string;
+  firstName?: string | null;
   lastName?: string | null;
   externalId?: string;
+  email?: string | null;
 }
 
 export interface IResourceInfo {
@@ -27,13 +28,18 @@ export interface IResourceDependency {
   resourceId: string;
   resourceName: string;
   isBlocking: boolean;
-  reason: 'LAYOUT_REQUIRED_FOR_WORKFLOW' | 'LAYOUT_EXISTS_IN_TARGET';
+  reason:
+    | 'LAYOUT_REQUIRED_FOR_WORKFLOW'
+    | 'LAYOUT_EXISTS_IN_TARGET'
+    | 'AGENT_REQUIRED_FOR_WORKFLOW'
+    | 'AGENT_EXISTS_IN_TARGET';
 }
 
 export interface IResourceDiffResult {
   resourceType: string;
   sourceResource?: IResourceInfo | null;
   targetResource?: IResourceInfo | null;
+  // biome-ignore lint/suspicious/noExplicitAny: the change shape is defined by the API sync types and not shared with the dashboard
   changes: any[];
   summary: IDiffSummary;
   dependencies?: IResourceDependency[];
@@ -109,10 +115,82 @@ export async function updateBridgeUrl({ environment, url }: { environment: IEnvi
   return put(`/environments/${environment._id}`, { body: { bridge: { url } } });
 }
 
+export type SubscriberTokensSetting = {
+  required: boolean;
+  requiredAt?: string;
+};
+
+export async function updateSubscriberTokensSetting({
+  environment,
+  required,
+}: {
+  environment: IEnvironment;
+  required: boolean;
+}): Promise<SubscriberTokensSetting> {
+  const { data } = await put<{ data: SubscriberTokensSetting }>(`/environments/${environment._id}/subscriber-tokens`, {
+    body: { required },
+  });
+
+  return data;
+}
+
+export type SubscriberSessionClientStats = {
+  client: string;
+  token: number;
+  withoutToken: number;
+  lastSeenWithoutTokenDaysAgo: number | null;
+};
+
+export type SubscriberSessionStats = {
+  days: number;
+  available: boolean;
+  clients: SubscriberSessionClientStats[];
+};
+
+export async function getSubscriberSessionStats({
+  environment,
+  days,
+  signal,
+}: {
+  environment: IEnvironment;
+  days: number;
+  signal?: AbortSignal;
+}): Promise<SubscriberSessionStats> {
+  const { data } = await get<{ data: SubscriberSessionStats }>(
+    `/environments/me/subscriber-session-stats?days=${days}`,
+    {
+      environment,
+      signal,
+    }
+  );
+
+  return data;
+}
+
 export async function getApiKeys({ environment }: { environment: IEnvironment }): Promise<{ data: IApiKey[] }> {
   // TODO: This is a technical debt on the API side.
   // This endpoints should be /environments/:environmentId/api-keys
   return get<{ data: IApiKey[] }>(`/environments/api-keys`, { environment });
+}
+
+export type DashboardInboxHashes = {
+  subscriberHash: string;
+  webChatSubscriberHash: string;
+};
+
+export async function getDashboardInboxHashes({
+  environment,
+  signal,
+}: {
+  environment: IEnvironment;
+  signal?: AbortSignal;
+}): Promise<DashboardInboxHashes> {
+  const { data } = await get<{ data: DashboardInboxHashes }>(`/environments/me/dashboard-inbox-hashes`, {
+    environment,
+    signal,
+  });
+
+  return data;
 }
 
 export async function getTags({ environment }: { environment: IEnvironment }): Promise<ITagsResponse> {
@@ -132,6 +210,14 @@ export async function deleteEnvironment({ environment }: { environment: IEnviron
 
 export async function regenerateApiKeys({ environment }: { environment: IEnvironment }): Promise<{ data: IApiKey[] }> {
   return post<{ data: IApiKey[] }>(`/environments/api-keys/regenerate`, { environment });
+}
+
+export async function createApiKey({ environment }: { environment: IEnvironment }): Promise<{ data: IApiKey[] }> {
+  return post<{ data: IApiKey[] }>(`/environments/api-keys`, { environment });
+}
+
+export async function deleteApiKey({ environment, hash }: { environment: IEnvironment; hash: string }): Promise<void> {
+  return del<void>(`/environments/api-keys/${hash}`, { environment });
 }
 
 export async function diffEnvironments({

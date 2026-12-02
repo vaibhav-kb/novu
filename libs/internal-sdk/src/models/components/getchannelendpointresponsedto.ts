@@ -8,6 +8,30 @@ import { ClosedEnum } from "../../types/enums.js";
 import { Result as SafeParseResult } from "../../types/fp.js";
 import { SDKValidationError } from "../errors/sdkvalidationerror.js";
 import {
+  GrafanaOnCallIntegrationEndpointDto,
+  GrafanaOnCallIntegrationEndpointDto$inboundSchema,
+} from "./grafanaoncallintegrationendpointdto.js";
+import {
+  LineUserEndpointDto,
+  LineUserEndpointDto$inboundSchema,
+} from "./lineuserendpointdto.js";
+import {
+  MsTeamsChannelEndpointDto,
+  MsTeamsChannelEndpointDto$inboundSchema,
+} from "./msteamschannelendpointdto.js";
+import {
+  MsTeamsUserEndpointDto,
+  MsTeamsUserEndpointDto$inboundSchema,
+} from "./msteamsuserendpointdto.js";
+import {
+  OpsgenieIntegrationEndpointDto,
+  OpsgenieIntegrationEndpointDto$inboundSchema,
+} from "./opsgenieintegrationendpointdto.js";
+import {
+  PagerDutyServiceEndpointDto,
+  PagerDutyServiceEndpointDto$inboundSchema,
+} from "./pagerdutyserviceendpointdto.js";
+import {
   PhoneEndpointDto,
   PhoneEndpointDto$inboundSchema,
 } from "./phoneendpointdto.js";
@@ -19,6 +43,22 @@ import {
   SlackUserEndpointDto,
   SlackUserEndpointDto$inboundSchema,
 } from "./slackuserendpointdto.js";
+import {
+  TelegramChatEndpointDto,
+  TelegramChatEndpointDto$inboundSchema,
+} from "./telegramchatendpointdto.js";
+import {
+  ToolWebhookEndpointDto,
+  ToolWebhookEndpointDto$inboundSchema,
+} from "./toolwebhookendpointdto.js";
+import {
+  WebexPersonEndpointDto,
+  WebexPersonEndpointDto$inboundSchema,
+} from "./webexpersonendpointdto.js";
+import {
+  WebexRoomEndpointDto,
+  WebexRoomEndpointDto$inboundSchema,
+} from "./webexroomendpointdto.js";
 import {
   WebhookEndpointDto,
   WebhookEndpointDto$inboundSchema,
@@ -33,6 +73,7 @@ export const GetChannelEndpointResponseDtoChannel = {
   Sms: "sms",
   Chat: "chat",
   Push: "push",
+  Tool: "tool",
 } as const;
 /**
  * The channel type (email, sms, push, chat, etc.).
@@ -45,6 +86,7 @@ export type GetChannelEndpointResponseDtoChannel = ClosedEnum<
  * The provider identifier (e.g., sendgrid, twilio, slack, etc.).
  */
 export const GetChannelEndpointResponseDtoProviderId = {
+  Anypost: "anypost",
   Emailjs: "emailjs",
   Mailgun: "mailgun",
   Mailjet: "mailjet",
@@ -67,6 +109,7 @@ export const GetChannelEndpointResponseDtoProviderId = {
   EmailWebhook: "email-webhook",
   Braze: "braze",
   NovuEmailAgent: "novu-email-agent",
+  AgentEmailInbox: "agent-email-inbox",
   Nexmo: "nexmo",
   Plivo: "plivo",
   Sms77: "sms77",
@@ -104,6 +147,7 @@ export const GetChannelEndpointResponseDtoProviderId = {
   Sinch: "sinch",
   IsendproSms: "isendpro-sms",
   CmTelecom: "cm-telecom",
+  RuachSms: "ruach-sms",
   Fcm: "fcm",
   Apns: "apns",
   Expo: "expo",
@@ -115,7 +159,9 @@ export const GetChannelEndpointResponseDtoProviderId = {
   Novu: "novu",
   Slack: "slack",
   Discord: "discord",
+  GoogleChat: "google-chat",
   Msteams: "msteams",
+  WebexMessaging: "webex-messaging",
   Mattermost: "mattermost",
   Ryver: "ryver",
   Zulip: "zulip",
@@ -123,8 +169,20 @@ export const GetChannelEndpointResponseDtoProviderId = {
   Getstream: "getstream",
   RocketChat: "rocket-chat",
   WhatsappBusiness: "whatsapp-business",
+  Line: "line",
   ChatWebhook: "chat-webhook",
   NovuSlack: "novu-slack",
+  Telegram: "telegram",
+  Sendblue: "sendblue",
+  PhotonImessage: "photon-imessage",
+  NovuWebChat: "novu-web-chat",
+  Anthropic: "anthropic",
+  NovuAnthropic: "novu-anthropic",
+  AnthropicAws: "anthropic-aws",
+  Pagerduty: "pagerduty",
+  Opsgenie: "opsgenie",
+  Grafana: "grafana",
+  ToolWebhook: "tool-webhook",
 } as const;
 /**
  * The provider identifier (e.g., sendgrid, twilio, slack, etc.).
@@ -143,6 +201,14 @@ export const GetChannelEndpointResponseDtoType = {
   Phone: "phone",
   MsTeamsChannel: "ms_teams_channel",
   MsTeamsUser: "ms_teams_user",
+  TelegramChat: "telegram_chat",
+  WebexRoom: "webex_room",
+  WebexPerson: "webex_person",
+  LineUser: "line_user",
+  PagerdutyService: "pagerduty_service",
+  OpsgenieIntegration: "opsgenie_integration",
+  GrafanaOncallIntegration: "grafana_oncall_integration",
+  ToolWebhook: "tool_webhook",
 } as const;
 /**
  * Type of channel endpoint
@@ -155,10 +221,20 @@ export type GetChannelEndpointResponseDtoType = ClosedEnum<
  * Endpoint data specific to the channel type
  */
 export type Endpoint =
+  | MsTeamsChannelEndpointDto
+  | PagerDutyServiceEndpointDto
+  | OpsgenieIntegrationEndpointDto
   | SlackChannelEndpointDto
   | SlackUserEndpointDto
   | WebhookEndpointDto
-  | PhoneEndpointDto;
+  | PhoneEndpointDto
+  | MsTeamsUserEndpointDto
+  | TelegramChatEndpointDto
+  | WebexRoomEndpointDto
+  | LineUserEndpointDto
+  | GrafanaOnCallIntegrationEndpointDto
+  | ToolWebhookEndpointDto
+  | WebexPersonEndpointDto;
 
 export type GetChannelEndpointResponseDto = {
   /**
@@ -197,10 +273,20 @@ export type GetChannelEndpointResponseDto = {
    * Endpoint data specific to the channel type
    */
   endpoint:
+    | MsTeamsChannelEndpointDto
+    | PagerDutyServiceEndpointDto
+    | OpsgenieIntegrationEndpointDto
     | SlackChannelEndpointDto
     | SlackUserEndpointDto
     | WebhookEndpointDto
-    | PhoneEndpointDto;
+    | PhoneEndpointDto
+    | MsTeamsUserEndpointDto
+    | TelegramChatEndpointDto
+    | WebexRoomEndpointDto
+    | LineUserEndpointDto
+    | GrafanaOnCallIntegrationEndpointDto
+    | ToolWebhookEndpointDto
+    | WebexPersonEndpointDto;
   /**
    * The timestamp indicating when the channel endpoint was created, in ISO 8601 format.
    */
@@ -233,10 +319,20 @@ export const Endpoint$inboundSchema: z.ZodType<
   z.ZodTypeDef,
   unknown
 > = z.union([
+  MsTeamsChannelEndpointDto$inboundSchema,
+  PagerDutyServiceEndpointDto$inboundSchema,
+  OpsgenieIntegrationEndpointDto$inboundSchema,
   SlackChannelEndpointDto$inboundSchema,
   SlackUserEndpointDto$inboundSchema,
   WebhookEndpointDto$inboundSchema,
   PhoneEndpointDto$inboundSchema,
+  MsTeamsUserEndpointDto$inboundSchema,
+  TelegramChatEndpointDto$inboundSchema,
+  WebexRoomEndpointDto$inboundSchema,
+  LineUserEndpointDto$inboundSchema,
+  GrafanaOnCallIntegrationEndpointDto$inboundSchema,
+  ToolWebhookEndpointDto$inboundSchema,
+  WebexPersonEndpointDto$inboundSchema,
 ]);
 
 export function endpointFromJSON(
@@ -264,10 +360,20 @@ export const GetChannelEndpointResponseDto$inboundSchema: z.ZodType<
   contextKeys: z.array(z.string()),
   type: GetChannelEndpointResponseDtoType$inboundSchema,
   endpoint: z.union([
+    MsTeamsChannelEndpointDto$inboundSchema,
+    PagerDutyServiceEndpointDto$inboundSchema,
+    OpsgenieIntegrationEndpointDto$inboundSchema,
     SlackChannelEndpointDto$inboundSchema,
     SlackUserEndpointDto$inboundSchema,
     WebhookEndpointDto$inboundSchema,
     PhoneEndpointDto$inboundSchema,
+    MsTeamsUserEndpointDto$inboundSchema,
+    TelegramChatEndpointDto$inboundSchema,
+    WebexRoomEndpointDto$inboundSchema,
+    LineUserEndpointDto$inboundSchema,
+    GrafanaOnCallIntegrationEndpointDto$inboundSchema,
+    ToolWebhookEndpointDto$inboundSchema,
+    WebexPersonEndpointDto$inboundSchema,
   ]),
   createdAt: z.string(),
   updatedAt: z.string(),

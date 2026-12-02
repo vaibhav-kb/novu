@@ -17,7 +17,7 @@ import {
 } from "./stepfilterdto.js";
 
 /**
- * The channel type for the integration
+ * The channel type for the integration. Not required for agent-kind integrations.
  */
 export const CreateIntegrationRequestDtoChannel = {
   InApp: "in_app",
@@ -25,18 +25,28 @@ export const CreateIntegrationRequestDtoChannel = {
   Sms: "sms",
   Chat: "chat",
   Push: "push",
+  Tool: "tool",
 } as const;
 /**
- * The channel type for the integration
+ * The channel type for the integration. Not required for agent-kind integrations.
  */
 export type CreateIntegrationRequestDtoChannel = ClosedEnum<
   typeof CreateIntegrationRequestDtoChannel
 >;
 
 /**
- * Configurations for the integration
+ * Distinguishes delivery integrations from agent-runtime integrations. Defaults to "delivery". Agent integrations do not require a channel.
  */
-export type Configurations = {};
+export const CreateIntegrationRequestDtoKind = {
+  Delivery: "delivery",
+  Agent: "agent",
+} as const;
+/**
+ * Distinguishes delivery integrations from agent-runtime integrations. Defaults to "delivery". Agent integrations do not require a channel.
+ */
+export type CreateIntegrationRequestDtoKind = ClosedEnum<
+  typeof CreateIntegrationRequestDtoKind
+>;
 
 export type CreateIntegrationRequestDto = {
   /**
@@ -54,11 +64,15 @@ export type CreateIntegrationRequestDto = {
   /**
    * The provider ID for the integration
    */
-  providerId: string;
+  providerId?: string | undefined;
   /**
-   * The channel type for the integration
+   * The channel type for the integration. Not required for agent-kind integrations.
    */
-  channel: CreateIntegrationRequestDtoChannel;
+  channel?: CreateIntegrationRequestDtoChannel | undefined;
+  /**
+   * Distinguishes delivery integrations from agent-runtime integrations. Defaults to "delivery". Agent integrations do not require a channel.
+   */
+  kind?: CreateIntegrationRequestDtoKind | undefined;
   /**
    * The credentials for the integration
    */
@@ -72,13 +86,19 @@ export type CreateIntegrationRequestDto = {
    */
   check?: boolean | undefined;
   /**
-   * Conditions for the integration
+   * Legacy StepFilter conditions. Ignored when `rules` is also set.
+   *
+   * @deprecated field: This will be removed in a future release, please migrate away from it as soon as possible.
    */
   conditions?: Array<StepFilterDto> | undefined;
   /**
+   * JSONLogic used at send time to select this integration. Takes precedence over `conditions`.
+   */
+  rules?: { [k: string]: any } | null | undefined;
+  /**
    * Configurations for the integration
    */
-  configurations?: Configurations | undefined;
+  configurations?: { [k: string]: string } | undefined;
 };
 
 /** @internal */
@@ -87,31 +107,24 @@ export const CreateIntegrationRequestDtoChannel$outboundSchema: z.ZodNativeEnum<
 > = z.nativeEnum(CreateIntegrationRequestDtoChannel);
 
 /** @internal */
-export type Configurations$Outbound = {};
-
-/** @internal */
-export const Configurations$outboundSchema: z.ZodType<
-  Configurations$Outbound,
-  z.ZodTypeDef,
-  Configurations
-> = z.object({});
-
-export function configurationsToJSON(configurations: Configurations): string {
-  return JSON.stringify(Configurations$outboundSchema.parse(configurations));
-}
+export const CreateIntegrationRequestDtoKind$outboundSchema: z.ZodNativeEnum<
+  typeof CreateIntegrationRequestDtoKind
+> = z.nativeEnum(CreateIntegrationRequestDtoKind);
 
 /** @internal */
 export type CreateIntegrationRequestDto$Outbound = {
   name?: string | undefined;
   identifier?: string | undefined;
   _environmentId?: string | undefined;
-  providerId: string;
-  channel: string;
+  providerId?: string | undefined;
+  channel?: string | undefined;
+  kind?: string | undefined;
   credentials?: CredentialsDto$Outbound | undefined;
   active?: boolean | undefined;
   check?: boolean | undefined;
   conditions?: Array<StepFilterDto$Outbound> | undefined;
-  configurations?: Configurations$Outbound | undefined;
+  rules?: { [k: string]: any } | null | undefined;
+  configurations?: { [k: string]: string } | undefined;
 };
 
 /** @internal */
@@ -123,13 +136,15 @@ export const CreateIntegrationRequestDto$outboundSchema: z.ZodType<
   name: z.string().optional(),
   identifier: z.string().optional(),
   environmentId: z.string().optional(),
-  providerId: z.string(),
-  channel: CreateIntegrationRequestDtoChannel$outboundSchema,
+  providerId: z.string().optional(),
+  channel: CreateIntegrationRequestDtoChannel$outboundSchema.optional(),
+  kind: CreateIntegrationRequestDtoKind$outboundSchema.optional(),
   credentials: CredentialsDto$outboundSchema.optional(),
   active: z.boolean().optional(),
   check: z.boolean().optional(),
   conditions: z.array(StepFilterDto$outboundSchema).optional(),
-  configurations: z.lazy(() => Configurations$outboundSchema).optional(),
+  rules: z.nullable(z.record(z.any())).optional(),
+  configurations: z.record(z.string()).optional(),
 }).transform((v) => {
   return remap$(v, {
     environmentId: "_environmentId",

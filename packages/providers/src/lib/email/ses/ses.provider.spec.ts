@@ -1,7 +1,14 @@
 import { SESv2Client } from '@aws-sdk/client-sesv2';
 import { EmailEventStatusEnum } from '@novu/stateless';
-import { describe, expect, test, vi } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 import { SESEmailProvider } from './ses.provider';
+
+// Restore spies between tests so each `vi.spyOn(SESv2Client.prototype, 'send')` starts with a
+// fresh call history. Without this, repeated spyOn calls share one accumulating mock and
+// `spy.mock.calls[0]` leaks the first test's invocation into every later test.
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 // Stub sns-validator so URL/structure tests don't perform real HTTPS cert downloads.
 // Tests assert the URL was either rejected before reaching the validator (Invalid AWS
@@ -189,11 +196,51 @@ test('should trigger ses library correctly with _passthrough', async () => {
   expect(response.id).toEqual('<mock-message-id@email.amazonses.com>');
 });
 
+test('should apply ConfigurationSetName when configurationSetName is set', async () => {
+  const mockResponse = { MessageId: 'mock-message-id' };
+  const spy = vi.spyOn(SESv2Client.prototype, 'send').mockImplementation(async () => {
+    return mockResponse as any;
+  });
+
+  const provider = new SESEmailProvider({ ...mockConfig, configurationSetName: 'my-config-set' });
+  await provider.sendMessage(mockNovuMessage);
+
+  expect(spy).toHaveBeenCalled();
+  expect(spy.mock.calls[0][0].input['ConfigurationSetName']).toEqual('my-config-set');
+});
+
+test('should not set ConfigurationSetName when configurationSetName is absent', async () => {
+  const mockResponse = { MessageId: 'mock-message-id' };
+  const spy = vi.spyOn(SESv2Client.prototype, 'send').mockImplementation(async () => {
+    return mockResponse as any;
+  });
+
+  const provider = new SESEmailProvider(mockConfig);
+  await provider.sendMessage(mockNovuMessage);
+
+  expect(spy).toHaveBeenCalled();
+  expect(spy.mock.calls[0][0].input['ConfigurationSetName']).toBeUndefined();
+});
+
 describe('getMessageId', () => {
   test('should return messageId when body is valid', async () => {
     const provider = new SESEmailProvider(mockConfig);
     const messageId = provider.getMessageId(mockSESMessage);
-    expect(messageId).toEqual([`<${mockSESMessage.mail.messageId}@${mockConfig.region}.amazonses.com>`]);
+    expect(messageId).toEqual([`<${mockSESMessage.mail.messageId}@email.amazonses.com>`]);
+  });
+
+  // The inbound webhook looks the message up by the id stored at send time, so the id rebuilt from
+  // the webhook body has to equal the one sendMessage returned for the same SES message.
+  test.each(['us-east-1', 'eu-west-1'])('should rebuild the id sendMessage returned in %s', async (region) => {
+    const mockResponse = { MessageId: mockSESMessage.mail.messageId };
+    vi.spyOn(SESv2Client.prototype, 'send').mockImplementation(async () => {
+      return mockResponse as any;
+    });
+
+    const provider = new SESEmailProvider({ ...mockConfig, region });
+    const sent = await provider.sendMessage(mockNovuMessage);
+
+    expect(provider.getMessageId(mockSESMessage)).toEqual([sent.id]);
   });
 
   test('should return undefined when event body is undefined', async () => {

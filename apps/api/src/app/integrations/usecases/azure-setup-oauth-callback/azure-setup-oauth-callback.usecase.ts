@@ -2,6 +2,9 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { buildZip, createHash, encryptCredentials, PinoLogger } from '@novu/application-generic';
 import { AgentIntegrationRepository, EnvironmentRepository, IntegrationRepository } from '@novu/dal';
 import axios, { AxiosError } from 'axios';
+import { buildAgentApiRootUrl } from '../../../agents/shared/util/agent-api-root-url';
+import { areHexDigestsEqual } from '../../../shared/helpers/timing-safe-equal';
+import { buildMsTeamsManifest } from '../../utils/msteams-manifest';
 import {
   AZURE_SETUP_OAUTH_SCOPES,
   AzureSetupStateData,
@@ -27,6 +30,8 @@ const REQUIRED_GRAPH_PERMISSIONS = [
   { id: 'e12dae10-5a57-4817-b79d-dfbec5348930', type: 'Role' }, // AppCatalog.Read.All
   { id: '9f67436c-5415-4e7f-8ac1-3014a7132630', type: 'Role' }, // TeamsAppInstallation.ReadWriteSelfForTeam.All
   { id: '908de74d-f8b2-4d6b-a9ed-2a17b3b78179', type: 'Role' }, // TeamsAppInstallation.ReadWriteSelfForUser.All
+  // Stores the files chat steps send in the channel's SharePoint folder or the recipient's OneDrive.
+  { id: '75359482-378d-4052-8f01-80520e7db3cd', type: 'Role' }, // Files.ReadWrite.All
 ];
 
 /** Graph resource ID for Microsoft Graph (constant) */
@@ -142,7 +147,7 @@ export class AzureSetupOauthCallback {
     try {
       const expectedSignature = createHash(signingKey, payload);
 
-      if (signature !== expectedSignature) {
+      if (!areHexDigestsEqual(expectedSignature, signature)) {
         throw new Error('Signature mismatch');
       }
 
@@ -237,7 +242,14 @@ export class AzureSetupOauthCallback {
 
     const appBody = {
       displayName: appName,
-      signInAudience: 'AzureADMyOrg',
+      /*
+       * Multi-tenant Entra app: required so external customer tenants can grant admin consent
+       * and authenticate their users against this app. The Azure Bot resource itself stays
+       * SingleTenant (multi-tenant Azure Bot creation was deprecated by Microsoft after
+       * 2025-07-31); cross-tenant messaging works once the Teams app is installed and consented
+       * in the customer tenant.
+       */
+      signInAudience: 'AzureADMultipleOrgs',
       requiredResourceAccess: [
         {
           resourceAppId: GRAPH_RESOURCE_APP_ID,
@@ -639,7 +651,7 @@ export class AzureSetupOauthCallback {
   }
 
   private async resolveWebhookEndpoint(stateData: AzureSetupStateData): Promise<string> {
-    const base = (process.env.API_ROOT_URL ?? 'https://api.novu.co').replace(/\/$/, '');
+    const base = buildAgentApiRootUrl();
 
     const link = await this.agentIntegrationRepository.findOne(
       {
@@ -748,7 +760,7 @@ export class AzureSetupOauthCallback {
   }
 
   private buildManifest(appId: string, agentName: string): Record<string, unknown> {
-    const apiBaseUrl = (process.env.API_ROOT_URL ?? 'https://api.novu.co').replace(/\/$/, '');
+    const apiBaseUrl = buildAgentApiRootUrl();
     let hostname = 'api.novu.co';
 
     try {
@@ -757,38 +769,7 @@ export class AzureSetupOauthCallback {
       // keep default
     }
 
-    return {
-      $schema: 'https://developer.microsoft.com/json-schemas/teams/v1.16/MicrosoftTeams.schema.json',
-      manifestVersion: '1.16',
-      version: '1.0.0',
-      id: appId,
-      developer: {
-        name: 'Your Company',
-        websiteUrl: 'https://your-domain.com',
-        privacyUrl: 'https://your-domain.com/privacy',
-        termsOfUseUrl: 'https://your-domain.com/terms',
-      },
-      name: { short: agentName, full: `${agentName} — powered by Novu` },
-      description: { short: `${agentName} bot`, full: 'A conversational agent powered by Novu.' },
-      icons: { outline: 'outline.png', color: 'color.png' },
-      accentColor: '#FFFFFF',
-      bots: [
-        {
-          botId: appId,
-          scopes: ['personal', 'team', 'groupchat'],
-          supportsFiles: false,
-          isNotificationOnly: false,
-        },
-      ],
-      permissions: ['identity', 'messageTeamMembers'],
-      validDomains: [hostname],
-      webApplicationInfo: { id: appId, resource: `api://${hostname}/${appId}` },
-      authorization: {
-        permissions: {
-          resourceSpecific: [{ name: 'ChannelMessage.Read.Group', type: 'Application' }],
-        },
-      },
-    };
+    return buildMsTeamsManifest({ appId, agentName, hostname });
   }
 
   private graphHeaders(accessToken: string): Record<string, string> {

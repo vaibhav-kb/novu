@@ -1,21 +1,82 @@
 import { useMemo } from 'react';
 import type { IEnvironmentDiffResponse, IResourceDependency, IResourceDiffResult } from '@/api/environments';
-
-type ResourceSelection = {
-  [resourceId: string]: {
-    selected: boolean;
-    disabled: boolean;
-    resource: IResourceDiffResult;
-  };
-};
+import type { RequiredByResource, ResourceSelectionState } from '@/hooks/use-changes-tree';
 
 type UseResourceDependenciesResult = {
   workflows: IResourceDiffResult[];
   layouts: IResourceDiffResult[];
   agents: IResourceDiffResult[];
   dependencyMap: Map<string, IResourceDependency[]>;
-  calculateDependencyState: (selection: ResourceSelection) => ResourceSelection;
+  calculateDependencyState: (selection: ResourceSelectionState) => ResourceSelectionState;
 };
+
+function getResourceId(resource: IResourceDiffResult): string | undefined {
+  return resource.sourceResource?.id || resource.targetResource?.id || undefined;
+}
+
+function resourceName(resource: IResourceDiffResult): string {
+  return resource.sourceResource?.name || resource.targetResource?.name || 'Unnamed resource';
+}
+
+function findSelectionId(selection: ResourceSelectionState, dependency: IResourceDependency): string | undefined {
+  for (const [id, state] of Object.entries(selection)) {
+    if (state.resource.resourceType !== dependency.resourceType) continue;
+
+    const actualId = getResourceId(state.resource);
+    if (actualId === dependency.resourceId || id === dependency.resourceId) return id;
+  }
+
+  return undefined;
+}
+
+function lockDependency(
+  selection: ResourceSelectionState,
+  dependency: IResourceDependency,
+  requiredBy: RequiredByResource
+) {
+  if (!dependency.isBlocking) return;
+
+  const selectionId = findSelectionId(selection, dependency);
+  if (!selectionId) return;
+
+  const current = selection[selectionId];
+  const alreadyListed = current.requiredBy.some((item) => item.id === requiredBy.id);
+  selection[selectionId] = {
+    ...current,
+    selected: true,
+    disabled: true,
+    requiredBy: alreadyListed ? current.requiredBy : [...current.requiredBy, requiredBy],
+  };
+}
+
+/** Forces blocking dependencies selected and records which selected change requires each one. */
+export function applyDependencyLocks(
+  selection: ResourceSelectionState,
+  dependencyMap: Map<string, IResourceDependency[]>
+): ResourceSelectionState {
+  const updated: ResourceSelectionState = {};
+
+  for (const [id, state] of Object.entries(selection)) {
+    updated[id] = { ...state, disabled: false, requiredBy: [] };
+  }
+
+  for (const [resourceId, state] of Object.entries(updated)) {
+    if (!state.selected) continue;
+
+    const dependencies = state.resource.dependencies ?? dependencyMap.get(resourceId) ?? [];
+    const requiredBy = {
+      id: resourceId,
+      name: resourceName(state.resource),
+      resourceType: state.resource.resourceType,
+    };
+
+    for (const dependency of dependencies) {
+      lockDependency(updated, dependency, requiredBy);
+    }
+  }
+
+  return updated;
+}
 
 export function useResourceDependencies(diffData: IEnvironmentDiffResponse | undefined): UseResourceDependenciesResult {
   const { workflows, layouts, agents, dependencyMap } = useMemo(() => {
@@ -27,30 +88,19 @@ export function useResourceDependencies(diffData: IEnvironmentDiffResponse | und
     const layoutResources = diffData.resources.filter((r: IResourceDiffResult) => r.resourceType === 'layout');
     const agentResources = diffData.resources.filter((r: IResourceDiffResult) => r.resourceType === 'agent');
 
-    // Build dependency map for quick lookup (include both workflows and layouts)
     const depMap = new Map<string, IResourceDependency[]>();
 
-    // Add workflow dependencies
-    workflowResources.forEach((workflow: IResourceDiffResult) => {
-      if (workflow.dependencies?.length) {
-        const workflowId = workflow.sourceResource?.id || workflow.targetResource?.id;
-
-        if (workflowId) {
-          depMap.set(workflowId, workflow.dependencies);
-        }
+    for (const resource of diffData.resources) {
+      if (!resource.dependencies?.length) {
+        continue;
       }
-    });
 
-    // Add layout dependencies to the map as well
-    layoutResources.forEach((layout: IResourceDiffResult) => {
-      if (layout.dependencies?.length) {
-        const layoutId = layout.sourceResource?.id || layout.targetResource?.id;
+      const resourceId = getResourceId(resource);
 
-        if (layoutId) {
-          depMap.set(layoutId, layout.dependencies);
-        }
+      if (resourceId) {
+        depMap.set(resourceId, resource.dependencies);
       }
-    });
+    }
 
     return {
       workflows: workflowResources,
@@ -60,73 +110,8 @@ export function useResourceDependencies(diffData: IEnvironmentDiffResponse | und
     };
   }, [diffData]);
 
-  // Function to calculate dependency state
   const calculateDependencyState = useMemo(() => {
-    return (selection: ResourceSelection): ResourceSelection => {
-      const updated = { ...selection };
-
-      // Reset all disabled states
-      Object.keys(updated).forEach((id) => {
-        updated[id] = { ...updated[id], disabled: false };
-      });
-
-      // Check dependencies for all selected resources (both workflows and layouts)
-      Object.entries(updated).forEach(([resourceId, resourceState]) => {
-        if (resourceState.selected) {
-          // Get dependencies from the resource itself
-          const resourceDependencies = resourceState.resource.dependencies;
-
-          if (resourceDependencies && resourceDependencies.length > 0) {
-            resourceDependencies.forEach((dep: IResourceDependency) => {
-              if (dep.isBlocking) {
-                // Find the dependent resource by ID and mark it as selected and disabled
-                Object.entries(updated).forEach(([depResourceId, depResourceState]) => {
-                  const depResource = depResourceState.resource;
-                  const depResourceActualId = depResource.sourceResource?.id || depResource.targetResource?.id;
-
-                  if (depResourceActualId === dep.resourceId) {
-                    updated[depResourceId] = {
-                      ...updated[depResourceId],
-                      selected: true,
-                      disabled: true,
-                    };
-                  }
-                });
-              }
-            });
-          }
-
-          // Also check if this is a workflow with dependencies (original logic)
-          if (resourceState.resource.resourceType === 'workflow') {
-            const dependencies = dependencyMap.get(resourceId);
-
-            if (dependencies) {
-              dependencies.forEach((dep: IResourceDependency) => {
-                // Find the dependent layout and mark as disabled if blocking
-                Object.entries(updated).forEach(([layoutId, layoutState]) => {
-                  if (layoutState.resource.resourceType === 'layout' && dep.isBlocking) {
-                    const layoutResource = layoutState.resource;
-                    const layoutResourceId = layoutResource.sourceResource?.id || layoutResource.targetResource?.id;
-
-                    const matchesById = layoutResourceId === dep.resourceId;
-
-                    if (matchesById) {
-                      updated[layoutId] = {
-                        ...updated[layoutId],
-                        selected: true,
-                        disabled: true,
-                      };
-                    }
-                  }
-                });
-              });
-            }
-          }
-        }
-      });
-
-      return updated;
-    };
+    return (selection: ResourceSelectionState) => applyDependencyLocks(selection, dependencyMap);
   }, [dependencyMap]);
 
   return {

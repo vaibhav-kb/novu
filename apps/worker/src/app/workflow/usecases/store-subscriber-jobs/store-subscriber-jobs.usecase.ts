@@ -1,6 +1,14 @@
-import { Injectable } from '@nestjs/common';
-import { BulkCreateExecutionDetails, InstrumentUsecase, StepRunRepository } from '@novu/application-generic';
-import { DalException, JobRepository, JobStatusEnum } from '@novu/dal';
+import { Injectable, Logger } from '@nestjs/common';
+import {
+  BulkCreateExecutionDetails,
+  buildStepRunTraceFromJob,
+  InstrumentUsecase,
+  mapEventTypeToTitle,
+  StepRunRepository,
+  StepRunV2Writer,
+  TraceLogRepository,
+} from '@novu/application-generic';
+import { DalException, JobEntity, JobRepository, JobStatusEnum } from '@novu/dal';
 import { PlatformException } from '../../../shared/utils';
 import { AddJob } from '../add-job';
 import { StoreSubscriberJobsCommand } from './store-subscriber-jobs.command';
@@ -11,7 +19,9 @@ export class StoreSubscriberJobs {
     private addJob: AddJob,
     private jobRepository: JobRepository,
     protected bulkCreateExecutionDetails: BulkCreateExecutionDetails,
-    private stepRunRepository: StepRunRepository
+    private stepRunRepository: StepRunRepository,
+    private traceLogRepository: TraceLogRepository,
+    private stepRunV2Writer: StepRunV2Writer
   ) {}
 
   @InstrumentUsecase()
@@ -27,6 +37,10 @@ export class StoreSubscriberJobs {
     }
 
     await this.stepRunRepository.createMany(storedJobs, { status: JobStatusEnum.QUEUED });
+    this.stepRunV2Writer.writeMany(storedJobs);
+
+    await this.emitStepCreatedTraces(storedJobs);
+
     const firstJob = storedJobs[0];
 
     const addJobCommand = {
@@ -40,5 +54,25 @@ export class StoreSubscriberJobs {
     };
 
     await this.addJob.execute(addJobCommand);
+  }
+
+  private async emitStepCreatedTraces(storedJobs: JobEntity[]): Promise<void> {
+    if (storedJobs.length === 0) {
+      return;
+    }
+
+    try {
+      await this.traceLogRepository.createStepRun(
+        storedJobs.map((job) =>
+          buildStepRunTraceFromJob(job, {
+            event_type: 'step_created',
+            title: mapEventTypeToTitle('step_created'),
+            status: 'success',
+          })
+        )
+      );
+    } catch (error) {
+      Logger.error({ err: error, jobIds: storedJobs.map((job) => job._id) }, 'Failed to emit step_created traces');
+    }
   }
 }

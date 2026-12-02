@@ -57,7 +57,9 @@ export type SubscribersNotificationsFeedQueryError =
  * Retrieve subscriber notifications
  *
  * @remarks
- * Retrieve subscriber in-app (inbox) notifications by its unique key identifier **subscriberId**.
+ * This API is deprecated, use v2 API instead. Retrieve subscriber in-app notifications by its unique key identifier **subscriberId**.
+ *
+ * @deprecated method: This will be removed in a future release, please migrate away from it as soon as possible.
  */
 export function useSubscribersNotificationsFeed(
   request: operations.SubscribersV1ControllerGetNotificationsFeedRequest,
@@ -84,7 +86,9 @@ export function useSubscribersNotificationsFeed(
  * Retrieve subscriber notifications
  *
  * @remarks
- * Retrieve subscriber in-app (inbox) notifications by its unique key identifier **subscriberId**.
+ * This API is deprecated, use v2 API instead. Retrieve subscriber in-app notifications by its unique key identifier **subscriberId**.
+ *
+ * @deprecated method: This will be removed in a future release, please migrate away from it as soon as possible.
  */
 export function useSubscribersNotificationsFeedSuspense(
   request: operations.SubscribersV1ControllerGetNotificationsFeedRequest,
@@ -114,6 +118,7 @@ export function setSubscribersNotificationsFeedData(
     parameters: {
       page?: number | undefined;
       limit?: number | undefined;
+      feedIdentifier?: Array<string> | undefined;
       read?: boolean | undefined;
       seen?: boolean | undefined;
       payload?: string | undefined;
@@ -135,6 +140,7 @@ export function invalidateSubscribersNotificationsFeed(
       parameters: {
         page?: number | undefined;
         limit?: number | undefined;
+        feedIdentifier?: Array<string> | undefined;
         read?: boolean | undefined;
         seen?: boolean | undefined;
         payload?: string | undefined;

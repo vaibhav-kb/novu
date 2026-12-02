@@ -1,31 +1,35 @@
 import { BadRequestException } from '@nestjs/common';
 import { ContextPayload } from '@novu/shared';
-import { isContextHmacValid, isHmacValid } from '../../shared/helpers/is-valid-hmac';
+import { isContextHmacValidForAnyKey, isHmacValidForAnyKey } from '../../shared/helpers/is-valid-hmac';
+
+export function invalidHmacHashError(): BadRequestException {
+  return new BadRequestException('Please provide a valid HMAC hash');
+}
 
 export function validateHmacEncryption({
-  apiKey,
+  apiKeys,
   subscriberId,
   subscriberHash,
 }: {
-  apiKey: string;
+  apiKeys: string[];
   subscriberId: string;
   subscriberHash?: string;
 }) {
-  if (!isHmacValid(apiKey, subscriberId, subscriberHash)) {
-    throw new BadRequestException('Please provide a valid HMAC hash');
+  if (!isHmacValidForAnyKey(apiKeys, subscriberId, subscriberHash)) {
+    throw invalidHmacHashError();
   }
 }
 
 export function validateContextHmacEncryption({
-  apiKey,
+  apiKeys,
   context,
   contextHash,
 }: {
-  apiKey: string;
+  apiKeys: string[];
   context: ContextPayload;
   contextHash?: string;
 }) {
-  if (!isContextHmacValid(apiKey, context, contextHash)) {
+  if (!isContextHmacValidForAnyKey(apiKeys, context, contextHash)) {
     throw new BadRequestException('Please provide a valid context HMAC hash');
   }
 }

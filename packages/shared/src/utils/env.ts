@@ -4,12 +4,12 @@ type CloudflareEnv = { env: Record<string, string> };
  * https://remix.run/blog/remix-vite-stable#cloudflare-pages-support
  */
 
-const hasCloudflareProxyContext = (context: any): context is { cloudflare: CloudflareEnv } => {
-  return !!context?.cloudflare?.env;
+const hasCloudflareProxyContext = (context: unknown): context is { cloudflare: CloudflareEnv } => {
+  return !!(context as { cloudflare?: Partial<CloudflareEnv> } | undefined)?.cloudflare?.env;
 };
 
-const hasCloudflareContext = (context: any): context is CloudflareEnv => {
-  return !!context?.env;
+const hasCloudflareContext = (context: unknown): context is CloudflareEnv => {
+  return !!(context as Partial<CloudflareEnv> | undefined)?.env;
 };
 
 /**
@@ -45,7 +45,13 @@ export const getEnvVariable = (name: string, context?: unknown): string => {
 
   // Cloudflare workers
   try {
-    return globalThis[name as keyof typeof globalThis];
+    const globalValue = globalThis[name as keyof typeof globalThis];
+    // Only return a real string. A bare `return globalThis[name]` yields
+    // `undefined` for a missing name (property access does not throw in Node),
+    // which breaks the `: string` contract and the `return ''` fallback below.
+    if (typeof globalValue === 'string') {
+      return globalValue;
+    }
   } catch (_) {
     // This will raise an error in Cloudflare Pages
   }
@@ -55,8 +61,7 @@ export const getEnvVariable = (name: string, context?: unknown): string => {
 
 export type EEAuthProvider = 'clerk' | 'better-auth';
 
-export const isEEAuthEnabled = () =>
-  process.env.NOVU_ENTERPRISE === 'true' || process.env.CI_EE_TEST === 'true';
+export const isEEAuthEnabled = () => process.env.NOVU_ENTERPRISE === 'true' || process.env.CI_EE_TEST === 'true';
 
 export const getEEAuthProvider = (): EEAuthProvider => {
   const provider = process.env.EE_AUTH_PROVIDER as EEAuthProvider | undefined;
@@ -67,3 +72,21 @@ export const getEEAuthProvider = (): EEAuthProvider => {
 export const isClerkEnabled = () => isEEAuthEnabled() && getEEAuthProvider() === 'clerk';
 
 export const isBetterAuthEnabled = () => isEEAuthEnabled() && getEEAuthProvider() === 'better-auth';
+
+/**
+ * Outbound SSRF DNS-pinning for HTTP request steps applies on Novu Cloud
+ * Enterprise builds.
+ *
+ * Bridge user-supplied URLs and provider webhook targets (email webhook,
+ * generic SMS, chat/push/tool webhooks) always enforce the outbound URL policy
+ * regardless of deployment mode — see ExecuteFrameworkRequest and the webhook
+ * providers. Self-hosted operators who need private/internal targets must
+ * allow-list them via NOVU_SAFE_OUTBOUND_ALLOW (link-local / cloud-metadata
+ * ranges are never allow-listed).
+ */
+export const isOutboundSsrfProtectionEnabled = (): boolean => {
+  const isEnterprise = getEnvVariable('NOVU_ENTERPRISE') === 'true' || getEnvVariable('CI_EE_TEST') === 'true';
+  const isSelfHosted = getEnvVariable('IS_SELF_HOSTED') === 'true';
+
+  return isEnterprise && !isSelfHosted;
+};

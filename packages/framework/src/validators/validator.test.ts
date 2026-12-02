@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { z } from 'zod';
+// Zod v3 schemas, as built by customers on `zod@3`. Zod v4 schemas are covered in `zod.validator.test.ts`.
+import { z } from 'zod/v3';
 import { JsonSchema, Schema, ZodSchema } from '../types/schema.types';
 import { transformSchema, validateData } from './base.validator';
 
@@ -330,6 +331,23 @@ describe('validators', () => {
 
       // @ts-expect-error - we are testing the type guard
       await expect(validateData(schema, {})).rejects.toThrow('Invalid schema');
+    });
+
+    it('should return errors for a Zod v4 schema, whose error exposes only `issues`', async () => {
+      // Zod v4 removed the `error.errors` alias, leaving `error.issues` as the only array of issues.
+      const zodV4Schema = {
+        safeParseAsync: async () => ({
+          success: false,
+          error: { issues: [{ path: ['name'], message: 'Invalid input' }] },
+        }),
+      } as unknown as ZodSchema;
+
+      const result = await validateData(zodV4Schema, { name: 123 });
+
+      expect(result).toEqual({
+        success: false,
+        errors: [{ message: 'Invalid input', path: '/name' }],
+      });
     });
   });
 

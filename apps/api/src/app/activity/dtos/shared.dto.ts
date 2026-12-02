@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { DeliveryLifecycleStatusEnum, SeverityLevelEnum } from '@novu/shared';
+import { DeliveryLifecycleDetail, DeliveryLifecycleStatusEnum, SeverityLevelEnum } from '@novu/shared';
 import { IsArray, IsBoolean, IsEnum, IsIn, IsOptional, IsString } from 'class-validator';
 
 export enum WorkflowRunStatusDtoEnum {
@@ -61,6 +61,15 @@ export class GetWorkflowRunResponseBaseDto {
   @IsIn(Object.values(DeliveryLifecycleStatusEnum))
   deliveryLifecycleStatus: DeliveryLifecycleStatusEnum;
 
+  @ApiPropertyOptional({
+    description:
+      'Why the run reached its delivery lifecycle status, e.g. preference or missing_email. Absent when no reason was recorded.',
+    enum: DeliveryLifecycleDetail,
+  })
+  @IsOptional()
+  @IsIn(Object.values(DeliveryLifecycleDetail))
+  deliveryLifecycleDetail?: DeliveryLifecycleDetail;
+
   @ApiProperty({ description: 'Trigger identifier' })
   @IsString()
   triggerIdentifier: string;
@@ -101,6 +110,11 @@ export class GetWorkflowRunResponseBaseDto {
   @IsOptional()
   @IsArray()
   topics?: TopicResponseDto[];
+
+  @ApiPropertyOptional({ description: 'Workflow run whose active digest this run was merged into' })
+  @IsOptional()
+  @IsString()
+  digestedWorkflowRunId?: string;
 }
 
 export enum ReportTypeEnum {

@@ -3,10 +3,14 @@ import {
   ClassSerializerInterceptor,
   Controller,
   Delete,
+  ForbiddenException,
   Get,
+  HttpCode,
+  HttpStatus,
   Param,
   Post,
   Put,
+  Query,
   UseInterceptors,
 } from '@nestjs/common';
 import { ApiExcludeEndpoint, ApiOperation, ApiParam, ApiTags } from '@nestjs/swagger';
@@ -18,6 +22,7 @@ import {
 } from '@novu/application-generic';
 import { CommunityOrganizationRepository } from '@novu/dal';
 import {
+  ApiAuthSchemeEnum,
   ApiServiceLevelEnum,
   FeatureFlagsKeysEnum,
   FeatureNameEnum,
@@ -28,16 +33,33 @@ import {
 } from '@novu/shared';
 import { ErrorDto } from '../../error-dto';
 import { RequireAuthentication } from '../auth/framework/auth.decorator';
-import { ExternalApiAccessible } from '../auth/framework/external-api.decorator';
+import { ExternalApiAccessible, OAuthAccessible } from '../auth/framework/external-api.decorator';
 import { ApiKey } from '../shared/dtos/api-key';
 import { ApiCommonResponses, ApiResponse } from '../shared/framework/response.decorator';
 import { SdkGroupName, SdkMethodName } from '../shared/framework/swagger/sdk.decorators';
 import { UserSession } from '../shared/framework/user.decorator';
+import { assertSubscriberTokensEnabled } from '../shared/utils/assert-subscriber-tokens-enabled';
+import {
+  assertEnvironmentScopedAccess,
+  isEnvironmentScopedAuthScheme,
+  isInternalAuthScheme,
+} from '../shared/utils/auth.utils';
 import { CreateEnvironmentRequestDto } from './dtos/create-environment-request.dto';
+import { DashboardInboxHashesResponseDto } from './dtos/dashboard-inbox-hashes-response.dto';
 import { EnvironmentResponseDto } from './dtos/environment-response.dto';
+import { SubscriberSessionStatsQueryDto, SubscriberSessionStatsResponseDto } from './dtos/subscriber-session-stats.dto';
+import {
+  SubscriberTokensSettingResponseDto,
+  UpdateSubscriberTokensSettingRequestDto,
+} from './dtos/subscriber-tokens-setting.dto';
 import { UpdateEnvironmentRequestDto } from './dtos/update-environment-request.dto';
+import { BuildDashboardInboxHashesCommand } from './usecases/build-dashboard-inbox-hashes/build-dashboard-inbox-hashes.command';
+import { BuildDashboardInboxHashes } from './usecases/build-dashboard-inbox-hashes/build-dashboard-inbox-hashes.usecase';
+import { CreateApiKey } from './usecases/create-api-key/create-api-key.usecase';
 import { CreateEnvironmentCommand } from './usecases/create-environment/create-environment.command';
 import { CreateEnvironment } from './usecases/create-environment/create-environment.usecase';
+import { DeleteApiKeyCommand } from './usecases/delete-api-key/delete-api-key.command';
+import { DeleteApiKey } from './usecases/delete-api-key/delete-api-key.usecase';
 import { DeleteEnvironmentCommand } from './usecases/delete-environment/delete-environment.command';
 import { DeleteEnvironment } from './usecases/delete-environment/delete-environment.usecase';
 import { GetApiKeysCommand } from './usecases/get-api-keys/get-api-keys.command';
@@ -45,9 +67,13 @@ import { GetApiKeys } from './usecases/get-api-keys/get-api-keys.usecase';
 import { GetEnvironment, GetEnvironmentCommand } from './usecases/get-environment';
 import { GetMyEnvironmentsCommand } from './usecases/get-my-environments/get-my-environments.command';
 import { GetMyEnvironments } from './usecases/get-my-environments/get-my-environments.usecase';
+import { GetSubscriberSessionStatsCommand } from './usecases/get-subscriber-session-stats/get-subscriber-session-stats.command';
+import { GetSubscriberSessionStats } from './usecases/get-subscriber-session-stats/get-subscriber-session-stats.usecase';
 import { RegenerateApiKeys } from './usecases/regenerate-api-keys/regenerate-api-keys.usecase';
 import { UpdateEnvironmentCommand } from './usecases/update-environment/update-environment.command';
 import { UpdateEnvironment } from './usecases/update-environment/update-environment.usecase';
+import { UpdateSubscriberTokensSettingCommand } from './usecases/update-subscriber-tokens-setting/update-subscriber-tokens-setting.command';
+import { UpdateSubscriberTokensSetting } from './usecases/update-subscriber-tokens-setting/update-subscriber-tokens-setting.usecase';
 
 /**
  * @deprecated use EnvironmentsControllerV2
@@ -62,10 +88,15 @@ export class EnvironmentsControllerV1 {
     private createEnvironmentUsecase: CreateEnvironment,
     private updateEnvironmentUsecase: UpdateEnvironment,
     private getApiKeysUsecase: GetApiKeys,
+    private createApiKeyUsecase: CreateApiKey,
+    private deleteApiKeyUsecase: DeleteApiKey,
     private regenerateApiKeysUsecase: RegenerateApiKeys,
     private getEnvironmentUsecase: GetEnvironment,
     private getMyEnvironmentsUsecase: GetMyEnvironments,
     private deleteEnvironmentUsecase: DeleteEnvironment,
+    private buildDashboardInboxHashesUsecase: BuildDashboardInboxHashes,
+    private updateSubscriberTokensSettingUsecase: UpdateSubscriberTokensSetting,
+    private getSubscriberSessionStatsUsecase: GetSubscriberSessionStats,
     private organizationRepository: CommunityOrganizationRepository,
     private featureFlagService: FeatureFlagsService
   ) {}
@@ -88,6 +119,44 @@ export class EnvironmentsControllerV1 {
     );
   }
 
+  @Get('/me/dashboard-inbox-hashes')
+  @ApiOperation({
+    summary: 'Sign the dashboard Inbox and web chat identities of the current environment',
+    description:
+      'Returns HMAC hashes, signed with the current environment API key, for the subscriber ids the dashboard ' +
+      'opens sessions as (the authenticated user and their web chat tester).',
+  })
+  @ApiResponse(DashboardInboxHashesResponseDto)
+  @ApiExcludeEndpoint()
+  @SkipPermissionsCheck()
+  async getDashboardInboxHashes(@UserSession() user: UserSessionData): Promise<DashboardInboxHashesResponseDto> {
+    return await this.buildDashboardInboxHashesUsecase.execute(
+      BuildDashboardInboxHashesCommand.create({
+        environmentId: user.environmentId,
+        organizationId: user.organizationId,
+        userId: user._id,
+      })
+    );
+  }
+
+  @Get('/me/subscriber-session-stats')
+  @ApiOperation({ summary: 'Count subscriber sessions of the current environment by auth method and SDK client' })
+  @ApiResponse(SubscriberSessionStatsResponseDto)
+  @ApiExcludeEndpoint()
+  @RequirePermissions(PermissionsEnum.API_KEY_READ)
+  async getSubscriberSessionStats(
+    @UserSession() user: UserSessionData,
+    @Query() query: SubscriberSessionStatsQueryDto
+  ): Promise<SubscriberSessionStatsResponseDto> {
+    return await this.getSubscriberSessionStatsUsecase.execute(
+      GetSubscriberSessionStatsCommand.create({
+        environmentId: user.environmentId,
+        organizationId: user.organizationId,
+        days: query.days,
+      })
+    );
+  }
+
   @Post('/')
   @ApiOperation({
     summary: 'Create an environment',
@@ -106,7 +175,9 @@ export class EnvironmentsControllerV1 {
     @UserSession() user: UserSessionData,
     @Body() body: CreateEnvironmentRequestDto
   ): Promise<EnvironmentResponseDto> {
-    const canAccessApiKeys = await this.canUserAccessApiKeys(user);
+    // Neither an API key nor an internal (service) token may mint readable API keys.
+    const isNonUserAuth = user.scheme === ApiAuthSchemeEnum.API_KEY || isInternalAuthScheme(user.scheme);
+    const canAccessApiKeys = isNonUserAuth ? false : await this.canUserAccessApiKeys(user);
 
     return await this.createEnvironmentUsecase.execute(
       CreateEnvironmentCommand.create({
@@ -121,6 +192,7 @@ export class EnvironmentsControllerV1 {
   }
 
   @Get('/')
+  @OAuthAccessible()
   @ApiOperation({
     summary: 'List all environments',
     description: `This API returns a list of environments for the current organization. 
@@ -132,13 +204,32 @@ export class EnvironmentsControllerV1 {
   @ExternalApiAccessible()
   @SkipPermissionsCheck()
   async listMyEnvironments(@UserSession() user: UserSessionData): Promise<EnvironmentResponseDto[]> {
-    const canAccessApiKeys = await this.canUserAccessApiKeys(user);
+    const isApiKeyAuth = user.scheme === ApiAuthSchemeEnum.API_KEY;
+    // OAuth and internal (service) tokens act for a user but must not read API keys.
+    const isDelegatedAuth = user.scheme === ApiAuthSchemeEnum.OAUTH2 || isInternalAuthScheme(user.scheme);
+    let canAccessApiKeys = false;
+
+    if (isApiKeyAuth) {
+      canAccessApiKeys = true;
+    } else if (!isDelegatedAuth) {
+      canAccessApiKeys = await this.canUserAccessApiKeys(user);
+    }
+
+    const isListEnvironmentsApiKeysEnabled = await this.featureFlagService.getFlag({
+      organization: { _id: user.organizationId },
+      user: { _id: user._id },
+      key: FeatureFlagsKeysEnum.IS_LIST_ENVIRONMENTS_API_KEYS_ENABLED,
+      defaultValue: false,
+    });
+
+    const shouldScopeApiKeysToCallerEnvironment = isApiKeyAuth && !isListEnvironmentsApiKeysEnabled;
 
     return await this.getMyEnvironmentsUsecase.execute(
       GetMyEnvironmentsCommand.create({
         organizationId: user.organizationId,
         environmentId: user.environmentId,
         returnApiKeys: canAccessApiKeys,
+        apiKeysEnvironmentId: shouldScopeApiKeysToCallerEnvironment ? user.environmentId : undefined,
         userId: user._id,
       })
     );
@@ -161,6 +252,8 @@ export class EnvironmentsControllerV1 {
     @Param('environmentId') environmentId: string,
     @Body() payload: UpdateEnvironmentRequestDto
   ) {
+    assertEnvironmentScopedAccess(user.scheme, user.environmentId, environmentId);
+
     return await this.updateEnvironmentUsecase.execute(
       UpdateEnvironmentCommand.create({
         environmentId,
@@ -176,6 +269,37 @@ export class EnvironmentsControllerV1 {
     );
   }
 
+  @Put('/:environmentId/subscriber-tokens')
+  @ApiOperation({ summary: 'Require signed subscriber tokens for an environment' })
+  @ApiParam({ name: 'environmentId', description: 'The unique identifier of the environment', type: String })
+  @ApiResponse(SubscriberTokensSettingResponseDto)
+  @ApiExcludeEndpoint()
+  @RequirePermissions(PermissionsEnum.ENVIRONMENT_WRITE)
+  async updateSubscriberTokensSetting(
+    @UserSession() user: UserSessionData,
+    @Param('environmentId') environmentId: string,
+    @Body() body: UpdateSubscriberTokensSettingRequestDto
+  ): Promise<SubscriberTokensSettingResponseDto> {
+    assertEnvironmentScopedAccess(user.scheme, user.environmentId, environmentId);
+    // Turning off is always allowed, so an environment can be cleared while the flag is off.
+    if (body.required) {
+      await assertSubscriberTokensEnabled({
+        featureFlagsService: this.featureFlagService,
+        environmentId,
+        organizationId: user.organizationId,
+      });
+    }
+
+    return await this.updateSubscriberTokensSettingUsecase.execute(
+      UpdateSubscriberTokensSettingCommand.create({
+        environmentId,
+        organizationId: user.organizationId,
+        userId: user._id,
+        required: body.required,
+      })
+    );
+  }
+
   @Get('/api-keys')
   @ApiOperation({
     summary: 'Get api keys',
@@ -186,6 +310,8 @@ export class EnvironmentsControllerV1 {
   @ApiExcludeEndpoint()
   @RequirePermissions(PermissionsEnum.API_KEY_READ)
   async listOrganizationApiKeys(@UserSession() user: UserSessionData): Promise<ApiKey[]> {
+    this.assertNotInternalAuth(user);
+
     const command = GetApiKeysCommand.create({
       userId: user._id,
       organizationId: user.organizationId,
@@ -195,11 +321,56 @@ export class EnvironmentsControllerV1 {
     return await this.getApiKeysUsecase.execute(command);
   }
 
+  @Post('/api-keys')
+  @ApiOperation({
+    summary: 'Create an additional api key',
+    description:
+      'Creates an additional API key for the current environment to support rolling key rotation without downtime.',
+  })
+  @ApiResponse(ApiKey, 201, true)
+  @ApiExcludeEndpoint()
+  @RequirePermissions(PermissionsEnum.API_KEY_WRITE)
+  async createOrganizationApiKey(@UserSession() user: UserSessionData): Promise<ApiKey[]> {
+    this.assertNotInternalAuth(user);
+
+    const command = GetApiKeysCommand.create({
+      userId: user._id,
+      organizationId: user.organizationId,
+      environmentId: user.environmentId,
+    });
+
+    return await this.createApiKeyUsecase.execute(command);
+  }
+
+  @Delete('/api-keys/:hash')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @ApiOperation({
+    summary: 'Delete an api key',
+    description: 'Deletes a specific API key of the current environment, identified by its SHA-256 hash.',
+  })
+  @ApiParam({ name: 'hash', description: 'The SHA-256 hash of the API key to delete', type: String })
+  @ApiExcludeEndpoint()
+  @RequirePermissions(PermissionsEnum.API_KEY_WRITE)
+  async deleteOrganizationApiKey(@UserSession() user: UserSessionData, @Param('hash') hash: string): Promise<void> {
+    this.assertNotInternalAuth(user);
+
+    const command = DeleteApiKeyCommand.create({
+      userId: user._id,
+      organizationId: user.organizationId,
+      environmentId: user.environmentId,
+      hash,
+    });
+
+    await this.deleteApiKeyUsecase.execute(command);
+  }
+
   @Post('/api-keys/regenerate')
   @ApiResponse(ApiKey, 201, true)
   @ApiExcludeEndpoint()
   @RequirePermissions(PermissionsEnum.API_KEY_WRITE)
   async regenerateOrganizationApiKeys(@UserSession() user: UserSessionData): Promise<ApiKey[]> {
+    this.assertNotInternalAuth(user);
+
     const command = GetApiKeysCommand.create({
       userId: user._id,
       organizationId: user.organizationId,
@@ -227,8 +398,16 @@ export class EnvironmentsControllerV1 {
         userId: user._id,
         organizationId: user.organizationId,
         environmentId,
+        userEnvironmentId: user.environmentId || undefined,
+        restrictToUserEnvironment: isEnvironmentScopedAuthScheme(user.scheme),
       })
     );
+  }
+
+  private assertNotInternalAuth(user: UserSessionData): void {
+    if (isInternalAuthScheme(user.scheme)) {
+      throw new ForbiddenException('Internal tokens cannot manage API keys');
+    }
   }
 
   private async canUserAccessApiKeys(user: UserSessionData): Promise<boolean> {

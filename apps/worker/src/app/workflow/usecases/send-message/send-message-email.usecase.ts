@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
 import {
+  type AgentEmailContext,
   CompileEmailTemplate,
   CompileEmailTemplateCommand,
   CreateExecutionDetails,
@@ -12,15 +13,19 @@ import {
   GetNovuProviderCredentials,
   Instrument,
   InstrumentUsecase,
+  type IntegrationSelectionResult,
   MailFactory,
   messageWebhookMapper,
+  ResolveAgentInboundAddresses,
   SelectIntegration,
   SelectVariant,
   SendWebhookMessage,
 } from '@novu/application-generic';
 import {
+  AgentRepository,
   EnvironmentEntity,
   EnvironmentRepository,
+  IEmailBlock,
   IntegrationEntity,
   LayoutRepository,
   MessageEntity,
@@ -31,6 +36,7 @@ import {
 } from '@novu/dal';
 import { EmailOutput } from '@novu/framework/internal';
 import {
+  buildAgentReplyToAddress,
   ChannelTypeEnum,
   DeliveryLifecycleDetail,
   DeliveryLifecycleStatusEnum,
@@ -47,7 +53,8 @@ import {
 import inlineCss from 'inline-css';
 
 import { PlatformException } from '../../../shared/utils';
-import { SendMessageBase } from './send-message.base';
+import { isEmailAttachment } from './attachment-channels';
+import { combineProviderOverrides, mergeTriggerProviderOverrides, SendMessageBase } from './send-message.base';
 import { SendMessageChannelCommand } from './send-message-channel.command';
 import { SendMessageResult, SendMessageStatus } from './send-message-type.usecase';
 
@@ -70,7 +77,9 @@ export class SendMessageEmail extends SendMessageBase {
     protected moduleRef: ModuleRef,
     private featureFlagService: FeatureFlagsService,
     private getLayoutUseCaseV0: GetLayoutUseCaseV0,
-    private sendWebhookMessage: SendWebhookMessage
+    private sendWebhookMessage: SendWebhookMessage,
+    private resolveAgentInboundAddresses: ResolveAgentInboundAddresses,
+    private agentRepository: AgentRepository
   ) {
     super(
       messageRepository,
@@ -84,23 +93,22 @@ export class SendMessageEmail extends SendMessageBase {
   }
 
   @InstrumentUsecase()
+  // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: Existing channel orchestration is outside this change.
   public async execute(command: SendMessageChannelCommand): Promise<SendMessageResult> {
-    let integration: IntegrationEntity | undefined;
+    let selection: IntegrationSelectionResult | undefined;
     const { subscriber } = command.compileContext;
     const email: string | undefined = command.overrides?.email?.toRecipient || subscriber?.email;
 
     const overrideSelectedIntegration = command.overrides?.email?.integrationIdentifier;
     try {
-      integration = await this.getIntegration({
+      selection = await this.getIntegration({
         organizationId: command.organizationId,
         environmentId: command.environmentId,
         channelType: ChannelTypeEnum.EMAIL,
         userId: command.userId,
         recipientEmail: email,
         identifier: overrideSelectedIntegration as string,
-        filterData: {
-          tenant: command.job.tenant,
-        },
+        filterData: this.getIntegrationFilterData(command),
       });
     } catch (e) {
       let detailEnum = DetailEnum.LIMIT_PASSED_NOVU_INTEGRATION;
@@ -132,7 +140,7 @@ export class SendMessageEmail extends SendMessageBase {
     if (!step) throw new PlatformException('Email channel step not found');
     if (!step.template) throw new PlatformException('Email channel template not found');
 
-    if (!integration) {
+    if (!selection) {
       await this.createExecutionDetails.execute(
         CreateExecutionDetailsCommand.create({
           ...CreateExecutionDetailsCommand.getDetailsFromJob(command.job),
@@ -157,13 +165,18 @@ export class SendMessageEmail extends SendMessageBase {
       };
     }
 
+    const { integration } = selection;
     const bridgeOutputs = command.bridgeData?.outputs;
 
     const [template, overrideLayoutId] = await Promise.all([
       this.processVariants(command),
       this.getOverrideLayoutId(command, !!bridgeOutputs),
-      this.sendSelectedIntegrationExecution(command.job, integration),
+      this.sendSelectedIntegrationExecution(command.job, selection),
     ]);
+
+    // Conditions or an integration override can send through a different provider
+    // than the one snapshotted onto the job. message_sent traces read job.providerId.
+    command.job.providerId = integration.providerId;
 
     if (template) {
       step.template = template;
@@ -171,16 +184,20 @@ export class SendMessageEmail extends SendMessageBase {
 
     const overrides = this.buildEmailProviderOverrides(command, integration?.providerId, command.step?.stepId);
 
-    let html;
+    let html = '';
     let subject = (bridgeOutputs as EmailOutput)?.subject || step?.template?.subject || '';
-    let content;
-    let senderName;
-    const bridgeFrom = (bridgeOutputs as EmailOutput)?.from;
+    let content: string | IEmailBlock[] = '';
+    let senderName: string | undefined;
+    const bridgeEmailOutput = bridgeOutputs as EmailOutput | undefined;
+    const bridgeFrom = bridgeEmailOutput?.from;
+    const useProviderDefaults = bridgeEmailOutput?.useProviderDefaults === true;
+    const stepReplyTo = bridgeEmailOutput?.replyTo?.trim() || undefined;
+    const controlPreheader = bridgeEmailOutput?.preheader?.trim() || undefined;
 
     const payload = {
       senderName: step.template.senderName,
       subject,
-      preheader: step.template.preheader,
+      preheader: controlPreheader || step.template.preheader,
       content: step.template.content,
       layoutId: overrideLayoutId || (overrideLayoutId === null ? null : step.template._layoutId),
       contentType: step.template.contentType ? step.template.contentType : 'editor',
@@ -189,6 +206,8 @@ export class SendMessageEmail extends SendMessageBase {
 
     const messagePayload = { ...command.payload };
     delete messagePayload.attachments;
+
+    const assignedAgentId = await this.resolveAssignedAgentId(command);
 
     const message: MessageEntity = await this.messageRepository.create({
       _notificationId: command.notificationId,
@@ -202,7 +221,7 @@ export class SendMessageEmail extends SendMessageBase {
       transactionId: command.transactionId,
       email,
       providerId: integration?.providerId,
-      payload: messagePayload,
+      payload: this.payloadToPersist(command, messagePayload),
       overrides,
       templateIdentifier: command.identifier,
       stepId: command.step.stepId,
@@ -210,6 +229,7 @@ export class SendMessageEmail extends SendMessageBase {
       tags: command.tags,
       severity: command.severity,
       contextKeys: command.contextKeys,
+      ...(assignedAgentId ? { _agentId: assignedAgentId } : {}),
     });
 
     let replyToAddress: string | undefined;
@@ -225,14 +245,19 @@ export class SendMessageEmail extends SendMessageBase {
       }
     }
 
-    try {
-      const i18nInstance = await this.initiateTranslations(
-        command.environmentId,
-        command.organizationId,
-        subscriber?.locale
-      );
+    if (!replyToAddress && !command.overrides?.email?.replyTo && stepReplyTo) {
+      replyToAddress = stepReplyTo;
+    }
 
+    try {
       if (!command.bridgeData) {
+        // Bridge output is already rendered (and translated), so translations are only loaded here.
+        const i18nInstance = await this.initiateTranslations(
+          command.environmentId,
+          command.organizationId,
+          subscriber?.locale
+        );
+
         ({ html, content, subject, senderName } = await this.compileEmailTemplateUsecase.execute(
           CompileEmailTemplateCommand.create({
             environmentId: command.environmentId,
@@ -303,7 +328,7 @@ export class SendMessageEmail extends SendMessageBase {
       })
     );
 
-    const attachments = (<IAttachmentOptions[]>command.payload.attachments)?.map(
+    const attachments = (<IAttachmentOptions[]>command.payload.attachments)?.filter(isEmailAttachment).map(
       (attachment) =>
         <IAttachmentOptions>{
           file: attachment.file,
@@ -315,9 +340,59 @@ export class SendMessageEmail extends SendMessageBase {
         }
     );
 
-    if (!email || !integration) {
+    const replaceToRecipient = overrides?.replaceToRecipient === true;
+    const hasOverrideRecipients = hasEmailOverrideRecipients(overrides);
+
+    if (replaceToRecipient && !hasOverrideRecipients) {
+      const mailErrorMessage = 'replaceToRecipient requires at least one of to / cc / bcc';
+
+      await this.sendErrorStatus(message, 'warning', 'mail_unexpected_error', mailErrorMessage, command);
+
+      await this.createExecutionDetails.execute(
+        CreateExecutionDetailsCommand.create({
+          ...CreateExecutionDetailsCommand.getDetailsFromJob(command.job),
+          messageId: message._id,
+          detail: DetailEnum.NOTIFICATION_ERROR,
+          source: ExecutionDetailsSourceEnum.INTERNAL,
+          status: ExecutionDetailsStatusEnum.FAILED,
+          isTest: false,
+          isRetry: false,
+          raw: JSON.stringify({ error: mailErrorMessage }),
+        })
+      );
+
+      return {
+        status: SendMessageStatus.FAILED,
+        errorMessage: DetailEnum.NOTIFICATION_ERROR,
+      };
+    }
+
+    const canSendWithoutSubscriberEmail = replaceToRecipient && hasOverrideRecipients;
+
+    if (!email && !canSendWithoutSubscriberEmail) {
       return await this.sendErrors(email, integration, message, command);
     }
+
+    let resolvedFromEmail = bridgeFrom?.email || undefined;
+    let resolvedSenderName = bridgeFrom?.name || senderName;
+
+    const needsAgentReplyTo = !replyToAddress && !command.overrides?.email?.replyTo;
+    const needsAgentSender = (!resolvedFromEmail || !resolvedSenderName) && !useProviderDefaults;
+
+    if (needsAgentReplyTo || needsAgentSender) {
+      const agentEmailContext = await this.resolveWorkflowAgentEmailContext(command);
+
+      if (needsAgentReplyTo && agentEmailContext.replyTo) {
+        replyToAddress = buildAgentReplyToAddress(agentEmailContext.replyTo, message._id);
+      }
+
+      if (needsAgentSender) {
+        resolvedFromEmail = resolvedFromEmail || agentEmailContext.senderEmail;
+        resolvedSenderName = resolvedSenderName || agentEmailContext.senderName;
+      }
+    }
+
+    resolvedFromEmail = resolvedFromEmail || integration?.credentials.from || 'no-reply@novu.co';
 
     const mailData: IEmailOptions = createMailData(
       {
@@ -325,9 +400,9 @@ export class SendMessageEmail extends SendMessageBase {
         to: email,
         subject,
         html: (bridgeOutputs as EmailOutput)?.body || html,
-        from: bridgeFrom?.email || integration?.credentials.from || 'no-reply@novu.co',
+        from: resolvedFromEmail,
         attachments,
-        senderName: bridgeFrom?.name || senderName,
+        senderName: resolvedSenderName,
         id: message._id,
         replyTo: replyToAddress,
         notificationDetails: {
@@ -344,10 +419,89 @@ export class SendMessageEmail extends SendMessageBase {
     }
 
     if (integration.providerId === EmailProviderIdEnum.EmailWebhook) {
-      mailData.payloadDetails = payload;
+      mailData.payloadDetails = command.bridgeData
+        ? {
+            ...payload,
+            content: (bridgeOutputs as EmailOutput)?.body || html || '',
+          }
+        : payload;
     }
 
     return await this.sendMessage(integration, mailData, message, command);
+  }
+
+  private async resolveAssignedAgentId(command: SendMessageChannelCommand): Promise<string | null> {
+    if (command.job._agentId !== undefined) {
+      if (command.job._agentId === null) {
+        return null;
+      }
+
+      return String(command.job._agentId);
+    }
+
+    const workflowAgent = command.workflow?.agent;
+    if (!workflowAgent?.identifier) {
+      return null;
+    }
+
+    const agent = await this.agentRepository.findOne(
+      {
+        identifier: workflowAgent.identifier,
+        _environmentId: command.environmentId,
+        _organizationId: command.organizationId,
+      },
+      ['_id']
+    );
+
+    return agent?._id ? String(agent._id) : null;
+  }
+
+  /**
+   * Resolve reply-to / sender defaults: job `_agentId` override, else workflow agent.
+   */
+  private async resolveWorkflowAgentEmailContext(command: SendMessageChannelCommand): Promise<AgentEmailContext> {
+    if (command.job._agentId !== undefined) {
+      if (command.job._agentId === null) {
+        return {};
+      }
+
+      try {
+        return await this.resolveAgentInboundAddresses.resolveAgentEmailContextById({
+          agentId: command.job._agentId,
+          environmentId: command.environmentId,
+          organizationId: command.organizationId,
+        });
+      } catch (error) {
+        Logger.warn(
+          { error, agentId: command.job._agentId },
+          'Failed to resolve workflow agent email context by ObjectId',
+          LOG_CONTEXT
+        );
+
+        return {};
+      }
+    }
+
+    const workflowAgent = command.workflow?.agent;
+    if (!workflowAgent) {
+      return {};
+    }
+
+    try {
+      return await this.resolveAgentInboundAddresses.resolveAgentEmailContext({
+        agent: workflowAgent,
+        environmentId: command.environmentId,
+        organizationId: command.organizationId,
+      });
+    } catch (error) {
+      Logger.warn(
+        { error, agentIdentifier: workflowAgent.identifier },
+        'Failed to resolve workflow agent email context',
+        LOG_CONTEXT
+      );
+
+      return {};
+    }
   }
 
   private async getReplyTo(command: SendMessageChannelCommand, messageId: string): Promise<string | null> {
@@ -476,7 +630,7 @@ export class SendMessageEmail extends SendMessageBase {
     try {
       const result = await mailHandler.send({
         ...mailData,
-        bridgeProviderData: this.combineOverrides(
+        bridgeProviderData: combineProviderOverrides(
           command.bridgeData,
           command.overrides,
           command.step.stepId,
@@ -494,6 +648,7 @@ export class SendMessageEmail extends SendMessageBase {
         },
         organizationId: command.organizationId,
         environmentId: command.environmentId,
+        environment: command.environment,
       });
 
       Logger.verbose({ command }, 'Email message has been sent', LOG_CONTEXT);
@@ -546,9 +701,7 @@ export class SendMessageEmail extends SendMessageBase {
        * Axios Error, to provide better readability, otherwise stringify ignores response object
        * TODO: Handle this at the handler level globally
        */
-      if (error?.isAxiosError && error.response) {
-        error = error.response;
-      }
+      const providerError = error?.isAxiosError && error.response ? error.response : error;
 
       await this.sendWebhookMessage.execute({
         eventType: WebhookEventEnum.MESSAGE_FAILED,
@@ -556,11 +709,12 @@ export class SendMessageEmail extends SendMessageBase {
         payload: {
           object: messageWebhookMapper(message, command.subscriberId),
           error: {
-            message: error.message || error.name || 'Error while sending email with provider',
+            message: providerError.message || providerError.name || 'Error while sending email with provider',
           },
         },
         organizationId: command.organizationId,
         environmentId: command.environmentId,
+        environment: command.environment,
       });
 
       await this.createExecutionDetails.execute(
@@ -573,7 +727,9 @@ export class SendMessageEmail extends SendMessageBase {
           isTest: false,
           isRetry: false,
           raw:
-            safeJsonStringify(error) === '{}' ? JSON.stringify({ message: error.message }) : safeJsonStringify(error),
+            safeJsonStringify(providerError) === '{}'
+              ? JSON.stringify({ message: providerError.message })
+              : safeJsonStringify(providerError),
         })
       );
 
@@ -653,36 +809,20 @@ export class SendMessageEmail extends SendMessageBase {
   }
 
   /**
-   * Builds the merged provider overrides object for email sending.
-   *
-   * Provider-specific fields (cc/bcc/from/replyTo/etc.) can arrive in three shapes:
-   *   1. Deprecated channel bucket:     `overrides.email`
-   *   2. Deprecated flat provider key:  `overrides.<providerId>`
-   *   3. Modern nested providers shape: `overrides.providers.<providerId>`
-   *                                     `overrides.steps.<stepId>.providers.<providerId>`
-   *
-   * All three are merged (step-level wins) so values like `cc` reach `createMailData`
-   * and downstream providers (e.g. SendGrid `personalizations[0].cc`).
+   * Merged so values like `cc` reach `createMailData` and downstream providers
+   * (e.g. SendGrid `personalizations[0].cc`).
    */
   private buildEmailProviderOverrides(
     command: SendMessageChannelCommand,
     providerId: string | undefined,
     stepId: string | undefined
-  ): Record<string, unknown> {
-    const deprecatedFlatEmailOverride = command.overrides?.email || {};
-    const deprecatedFlatProviderOverride = providerId
-      ? (command.overrides as Record<string, Record<string, unknown>>)?.[providerId] || {}
-      : {};
-    const providerOverride = providerId ? command.overrides?.providers?.[providerId] || {} : {};
-    const stepProviderOverride =
-      providerId && stepId ? command.overrides?.steps?.[stepId]?.providers?.[providerId] || {} : {};
-
-    return {
-      ...deprecatedFlatEmailOverride,
-      ...deprecatedFlatProviderOverride,
-      ...providerOverride,
-      ...stepProviderOverride,
-    };
+  ): EmailMessageOverrides {
+    return mergeTriggerProviderOverrides(
+      command.overrides,
+      ChannelTypeEnum.EMAIL,
+      providerId,
+      stepId
+    ) as EmailMessageOverrides;
   }
 
   public buildFactoryIntegration(integration: IntegrationEntity) {
@@ -696,18 +836,67 @@ export class SendMessageEmail extends SendMessageBase {
   }
 }
 
-const createMailData = (options: IEmailOptions, overrides: Record<string, any>): IEmailOptions => {
-  const filterDuplicate = (prev: string[], current: string) => (prev.includes(current) ? prev : [...prev, current]);
+function hasEmailOverrideRecipients(emailOverrides?: Record<string, unknown>): boolean {
+  if (!emailOverrides) {
+    return false;
+  }
 
-  let to = Array.isArray(options.to) ? options.to : [options.to];
-  to = [...to, ...(overrides?.to || [])];
-  to = to.reduce(filterDuplicate, []);
+  const to = emailOverrides.to;
+  const cc = emailOverrides.cc;
+  const bcc = emailOverrides.bcc;
+
+  return (
+    (Array.isArray(to) && to.length > 0) ||
+    (Array.isArray(cc) && cc.length > 0) ||
+    (Array.isArray(bcc) && bcc.length > 0)
+  );
+}
+
+function hasExplicitEmptyToOverride(overrides: Record<string, unknown>): boolean {
+  return 'to' in overrides && Array.isArray(overrides.to) && overrides.to.length === 0;
+}
+
+type EmailMessageOverrides = {
+  replaceToRecipient?: boolean;
+  to?: string[];
+  from?: string;
+  text?: string;
+  html?: string;
+  cc?: string[];
+  bcc?: string[];
+  ipPoolName?: string;
+  senderName?: string;
+  subject?: string;
+  customData?: Record<string, unknown>;
+  headers?: Record<string, string>;
+};
+
+const createMailData = (options: IEmailOptions, overrides: EmailMessageOverrides): IEmailOptions => {
+  const filterDuplicate = (prev: string[], current: string) => (prev.includes(current) ? prev : [...prev, current]);
+  const replaceToRecipient = overrides?.replaceToRecipient === true;
+  const explicitEmptyTo = replaceToRecipient && hasExplicitEmptyToOverride(overrides);
+  const from = overrides?.from || options.from;
+
+  let to: string[];
+
+  if (replaceToRecipient) {
+    to = Array.isArray(overrides?.to) ? [...overrides.to] : [];
+  } else {
+    const baseTo = Array.isArray(options.to) ? options.to : [options.to];
+    to = [...baseTo, ...(overrides?.to || [])];
+    to = to.reduce(filterDuplicate, []);
+  }
+
+  if (replaceToRecipient && to.length === 0 && from && !explicitEmptyTo) {
+    to = [from];
+  }
+
   const ipPoolName = overrides?.ipPoolName ? { ipPoolName: overrides?.ipPoolName } : {};
 
   return {
     ...options,
     to,
-    from: overrides?.from || options.from,
+    from,
     text: overrides?.text,
     html: overrides?.html || overrides?.text || options.html,
     cc: overrides?.cc || [],

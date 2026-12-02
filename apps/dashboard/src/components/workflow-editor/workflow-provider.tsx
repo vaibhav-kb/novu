@@ -16,6 +16,7 @@ import {
 } from '@/components/primitives/dialog';
 import { useEnvironment } from '@/context/environment/hooks';
 import { useBeforeUnload } from '@/hooks/use-before-unload';
+import { parseWorkflowLimitError, type WorkflowLimitError } from '@/hooks/use-create-workflow';
 import { useDataRef } from '@/hooks/use-data-ref';
 import { useFetchWorkflow } from '@/hooks/use-fetch-workflow';
 import { useInvocationQueue } from '@/hooks/use-invocation-queue';
@@ -24,15 +25,19 @@ import { useUpdateWorkflow } from '@/hooks/use-update-workflow';
 import { createContextHook } from '@/utils/context';
 import { getIdFromSlug, STEP_DIVIDER } from '@/utils/id-utils';
 import { buildRoute, ROUTES } from '@/utils/routes';
+import { findDigestStepBeforeCurrent } from './step-utils';
 import { showErrorToast } from './toasts';
+import { WorkflowLimitUpgradeDialog } from './workflow-limit-upgrade-dialog';
 import { WorkflowSchemaProvider } from './workflow-schema-provider';
 
 export type DraftStep = StepCreateDto & {
   stepId: string;
 };
 
+export type UpdateWorkflowData = UpdateWorkflowDto | ((current: WorkflowResponseDto) => UpdateWorkflowDto);
+
 export type UpdateWorkflowFn = (
-  data: UpdateWorkflowDto,
+  data: UpdateWorkflowData,
   options?: {
     onSuccess?: (workflow: WorkflowResponseDto) => void;
     onError?: (error: unknown) => void;
@@ -51,13 +56,27 @@ export type WorkflowContextType = {
   lastSaveError: unknown | null;
 };
 
-const WorkflowContext = createContext<WorkflowContextType>({} as WorkflowContextType);
+export const WorkflowContext = createContext<WorkflowContextType>({} as WorkflowContextType);
 
 export const WorkflowProvider = ({ children }: { children: ReactNode }) => {
   const { currentEnvironment } = useEnvironment();
   const { workflowSlug = '', stepSlug = '' } = useParams<{ workflowSlug?: string; stepSlug?: string }>();
   const navigate = useNavigate();
   const [lastSaveError, setLastSaveError] = useState<unknown | null>(null);
+  const [activeWorkflowLimitError, setActiveWorkflowLimitError] = useState<WorkflowLimitError | null>(null);
+
+  /** Plan-limit rejections (only raised when activating a workflow) open the upgrade dialog instead of a toast. */
+  const handleSaveError = useCallback((error: unknown) => {
+    const limitError = parseWorkflowLimitError(error);
+
+    if (limitError) {
+      setActiveWorkflowLimitError(limitError);
+
+      return;
+    }
+
+    showErrorToast(undefined, error);
+  }, []);
 
   const { workflow, isPending, error, refetch } = useFetchWorkflow({
     workflowSlug: workflowSlug !== 'new' ? workflowSlug : undefined,
@@ -72,42 +91,10 @@ export const WorkflowProvider = ({ children }: { children: ReactNode }) => {
     );
   }, [workflow, stepSlug]);
 
-  const isStepAfterDigest = useMemo(() => {
-    const step = getStep();
-    if (!step) return false;
-
-    const index = workflow?.steps.findIndex(
-      (current) =>
-        getIdFromSlug({ slug: current.slug, divider: STEP_DIVIDER }) ===
-        getIdFromSlug({ slug: step.slug, divider: STEP_DIVIDER })
-    );
-    /**
-     * < 1 means that the step is the first step in the workflow
-     */
-    if (index === undefined || index < 1) return false;
-
-    const hasDigestStepInBetween = workflow?.steps.slice(0, index).some((s) => s.type === 'digest');
-
-    return Boolean(hasDigestStepInBetween);
-  }, [getStep, workflow?.steps]);
-
-  const digestStepBeforeCurrent = useMemo(() => {
-    if (!workflow || !isStepAfterDigest) return undefined;
-
-    const index = workflow.steps.findIndex(
-      (step) =>
-        getIdFromSlug({ slug: stepSlug, divider: STEP_DIVIDER }) ===
-        getIdFromSlug({ slug: step.slug, divider: STEP_DIVIDER })
-    );
-
-    if (index === -1) return undefined;
-
-    const stepsBeforeCurrent = workflow.steps.slice(0, index);
-
-    const digestStep = stepsBeforeCurrent.reverse().find((step) => step.type === 'digest');
-
-    return digestStep;
-  }, [workflow, isStepAfterDigest, stepSlug]);
+  const digestStepBeforeCurrent = useMemo(
+    () => findDigestStepBeforeCurrent(workflow?.steps, getStep()),
+    [workflow?.steps, getStep]
+  );
 
   const { enqueue, hasPendingItems } = useInvocationQueue();
 
@@ -118,7 +105,7 @@ export const WorkflowProvider = ({ children }: { children: ReactNode }) => {
     },
     onError: (error) => {
       setLastSaveError(error);
-      showErrorToast(undefined, error);
+      handleSaveError(error);
     },
     onSuccess: () => {
       setLastSaveError(null);
@@ -132,7 +119,7 @@ export const WorkflowProvider = ({ children }: { children: ReactNode }) => {
     },
     onError: (error) => {
       setLastSaveError(error);
-      showErrorToast(undefined, error);
+      handleSaveError(error);
     },
     onSuccess: () => {
       setLastSaveError(null);
@@ -141,24 +128,29 @@ export const WorkflowProvider = ({ children }: { children: ReactNode }) => {
 
   const update = useCallback(
     (
-      data: UpdateWorkflowDto,
+      data: UpdateWorkflowData,
       options?: { onSuccess?: (workflow: WorkflowResponseDto) => void; onError?: (error: unknown) => void }
     ) => {
       const currentWorkflow = workflowRef.current;
       if (currentWorkflow) {
         enqueue(async () => {
           try {
-            const res = await updateWorkflow({ workflowSlug: currentWorkflow.slug, workflow: { ...data } });
+            // Resolve a functional payload against the latest saved workflow so concurrent
+            // field edits (e.g. severity + critical toggle) don't clobber each other.
+            const base = workflowRef.current ?? currentWorkflow;
+            const payload = typeof data === 'function' ? data(base) : data;
+            const res = await updateWorkflow({ workflowSlug: base.slug, workflow: { ...payload } });
+            workflowRef.current = res;
             options?.onSuccess?.(res);
           } catch (error) {
             setLastSaveError(error);
             options?.onError?.(error);
-            showErrorToast(undefined, error);
+            handleSaveError(error);
           }
         });
       }
     },
-    [enqueue, updateWorkflow, workflowRef]
+    [enqueue, updateWorkflow, workflowRef, handleSaveError]
   );
 
   const isUpdatePatchPending = isPatchPending || isUpdatePending || hasPendingItems;
@@ -247,6 +239,11 @@ export const WorkflowProvider = ({ children }: { children: ReactNode }) => {
         isOpen={blocker.state === 'blocked'}
         isUpdatePatchPending={isUpdatePatchPending}
         onCancel={handleCancelNavigation}
+      />
+      <WorkflowLimitUpgradeDialog
+        action="activate"
+        error={activeWorkflowLimitError}
+        onClose={() => setActiveWorkflowLimitError(null)}
       />
       <WorkflowContext.Provider value={value}>
         <WorkflowSchemaProvider>{children}</WorkflowSchemaProvider>

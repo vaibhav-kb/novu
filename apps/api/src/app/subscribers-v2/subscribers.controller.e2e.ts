@@ -2,7 +2,6 @@ import { Novu } from '@novu/api';
 import { SubscriberResponseDto } from '@novu/api/models/components';
 import { OrderDirection } from '@novu/api/models/operations';
 import { SubscribersControllerSearchSubscribersRequest } from '@novu/api/src/models/operations';
-import { SubscriberRepository } from '@novu/dal';
 import { UserSession } from '@novu/testing';
 import { expect } from 'chai';
 import { randomBytes } from 'crypto';
@@ -11,7 +10,6 @@ import { initNovuClassSdk } from '../shared/helpers/e2e/sdk/e2e-sdk.helper';
 let session: UserSession;
 
 describe('Subscriber Controller E2E API Testing #novu-v2', () => {
-  const subscriberRepository = new SubscriberRepository();
   let novuClient: Novu;
   beforeEach(async () => {
     session = new UserSession();
@@ -70,17 +68,25 @@ describe('Subscriber Controller E2E API Testing #novu-v2', () => {
           expectedArraySize: 1,
         });
 
-        expect(subscribers[0].email).to.contain(uuid);
+        expect(subscribers[0].email).to.equal(`test-${uuid}@subscriber.com`);
       });
 
-      it('should find subscriber by phone', async () => {
+      it('should find subscriber by exact phone', async () => {
         const uuid = generateUUID();
         await createSubscriberAndValidate(uuid);
 
         const subscribers = await getAllAndValidate({
-          searchParams: { phone: '1234567' },
+          searchParams: { phone: '+1234567890' },
           expectedTotalResults: 1,
           expectedArraySize: 1,
+        });
+
+        expect(subscribers[0].phone).to.equal('+1234567890');
+
+        await getAllAndValidate({
+          searchParams: { phone: '1234567' },
+          expectedTotalResults: 0,
+          expectedArraySize: 0,
         });
 
         await getAllAndValidate({
@@ -88,15 +94,6 @@ describe('Subscriber Controller E2E API Testing #novu-v2', () => {
           expectedTotalResults: 0,
           expectedArraySize: 0,
         });
-
-        const subscribers3 = await getAllAndValidate({
-          searchParams: { phone: '+1234567890' },
-          expectedTotalResults: 1,
-          expectedArraySize: 1,
-        });
-
-        expect(subscribers[0].phone).to.equal('+1234567890');
-        expect(subscribers3[0].phone).to.equal('+1234567890');
       });
 
       it('should find subscriber by full name', async () => {
@@ -126,30 +123,30 @@ describe('Subscriber Controller E2E API Testing #novu-v2', () => {
         expect(subscribers[0].subscriberId).to.equal(`test-subscriber-${uuid}`);
       });
 
-      it('should find subscriber by partial email match', async () => {
+      it('should not find subscriber by partial email match', async () => {
         const uuid = generateUUID();
         await createSubscriberAndValidate(uuid);
 
         const subscribers = await getAllAndValidate({
           searchParams: { email: `test-${uuid.substring(0, 5)}` },
-          expectedTotalResults: 1,
-          expectedArraySize: 1,
+          expectedTotalResults: 0,
+          expectedArraySize: 0,
         });
 
-        expect(subscribers[0].email).to.contain(uuid);
+        expect(subscribers).to.be.empty;
       });
 
-      it('should find subscriber by partial phone match', async () => {
+      it('should not find subscriber by partial phone match', async () => {
         const uuid = generateUUID();
         await createSubscriberAndValidate(uuid);
 
         const subscribers = await getAllAndValidate({
           searchParams: { phone: '123456' },
-          expectedTotalResults: 1,
-          expectedArraySize: 1,
+          expectedTotalResults: 0,
+          expectedArraySize: 0,
         });
 
-        expect(subscribers[0].phone).to.equal('+1234567890');
+        expect(subscribers).to.be.empty;
       });
 
       it('should find subscriber by partial name match', async () => {
@@ -288,25 +285,6 @@ describe('Subscriber Controller E2E API Testing #novu-v2', () => {
         const sortedIds = [...allIds].sort((a, b) => (!a || !b ? 0 : b.localeCompare(a)));
         expect(allIds).to.deep.equal(sortedIds);
       });
-    });
-  });
-  describe('Create Subscriber', () => {
-    it.skip(`should not create multiple subscribers when multiple triggers are made        
-         with the same not created subscribers `, async () => {
-      for (let i = 0; i < 2; i += 1) {
-        const subscriberId = `not-created-twice-subscriber${i}`;
-        await Promise.all([
-          novuClient.subscribers.create({ subscriberId, firstName: 'TestSubFName', lastName: 'TestSubLName' }),
-          novuClient.subscribers.create({ subscriberId, firstName: 'TestSubFName', lastName: 'TestSubLName' }),
-        ]);
-
-        const subscribers = await subscriberRepository.find({
-          _environmentId: session.environment._id,
-          subscriberId,
-        });
-
-        expect(subscribers.length).to.equal(1);
-      }
     });
   });
 

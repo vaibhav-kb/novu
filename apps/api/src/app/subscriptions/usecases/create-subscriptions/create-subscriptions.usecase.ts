@@ -25,6 +25,7 @@ import {
   FeatureFlagsKeysEnum,
   PreferencesTypeEnum,
   SeverityLevelEnum,
+  TOPIC_SUBSCRIPTION_IDENTIFIER_MAX_LENGTH,
   VALID_ID_REGEX,
 } from '@novu/shared';
 import { RulesLogic } from 'json-logic-js';
@@ -38,6 +39,13 @@ import {
 } from '../../../shared/dtos/subscriptions/create-subscriptions-response.dto';
 import { CreateSubscriptionPreferencesUsecase } from '../create-subscription-preferences/create-subscription-preferences.usecase';
 import { CreateSubscriptionsCommand } from './create-subscriptions.command';
+
+/** A found subscriber paired with the identifier and name it asked for (or the default identifier). */
+interface RequestedSubscription {
+  subscriber: SubscriberEntity;
+  identifier: string;
+  name?: string;
+}
 
 @Injectable()
 export class CreateSubscriptionsUsecase {
@@ -56,7 +64,23 @@ export class CreateSubscriptionsUsecase {
   }
 
   @InstrumentUsecase()
+  // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: sequential subscription steps (identifier validation, topic upsert, subscriber lookup, limit check, create, preferences) assembled into one response
   async execute(command: CreateSubscriptionsCommand): Promise<CreateSubscriptionsResponseDto> {
+    const { validSubscriptions, identifierErrors } = this.validateSubscriptionIdentifiers(command.subscriptions);
+    const errors: SubscriptionErrorDto[] = [...identifierErrors];
+
+    if (validSubscriptions.length === 0) {
+      return {
+        data: [],
+        meta: {
+          totalCount: command.subscriptions.length,
+          successful: 0,
+          failed: command.subscriptions.length,
+        },
+        errors,
+      };
+    }
+
     const useContextFiltering = await this.featureFlagsService.getFlag({
       key: FeatureFlagsKeysEnum.IS_CONTEXT_PREFERENCES_ENABLED,
       defaultValue: false,
@@ -75,10 +99,9 @@ export class CreateSubscriptionsUsecase {
     );
     const topic = await this.upsertTopic(command);
 
-    const errors: SubscriptionErrorDto[] = [];
     const subscriptionData: SubscriptionResponseDto[] = [];
 
-    const externalSubscriberIds = command.subscriptions.map((subscription) => subscription.subscriberId);
+    const externalSubscriberIds = validSubscriptions.map((subscription) => subscription.subscriberId);
     const foundSubscribers = await this.subscriberRepository.searchByExternalSubscriberIds({
       _environmentId: command.environmentId,
       _organizationId: command.organizationId,
@@ -108,24 +131,28 @@ export class CreateSubscriptionsUsecase {
       };
     }
 
-    const subscribersToFind = foundSubscribers.map((sub) => ({
-      _subscriberId: sub._id.toString(),
-      identifier:
-        command.subscriptions.find((s) => s.subscriberId === sub.subscriberId)?.identifier ||
-        buildDefaultSubscriptionIdentifier(command.topicKey, sub.subscriberId, contextKeys),
-    }));
-
-    const contextQuery = this.topicSubscribersRepository.buildContextExactMatchQuery(contextKeys, {
-      enabled: useContextFiltering,
+    const requestedSubscriptions = this.resolveRequestedSubscriptions({
+      topicKey: command.topicKey,
+      foundSubscribers,
+      subscriptions: validSubscriptions,
+      contextKeys,
+    });
+    const existingSubscriptions = await this.findExistingSubscriptions({
+      command,
+      topic,
+      requestedSubscriptions,
+      contextKeys,
+      useContextFiltering,
     });
 
-    const existingSubscriptions = await this.topicSubscribersRepository.find({
-      _environmentId: command.environmentId,
-      _organizationId: command.organizationId,
-      _topicId: topic._id,
-      identifier: { $in: subscribersToFind.map((sub) => sub.identifier) },
-      ...contextQuery,
-    });
+    const subscribersById = new Map(foundSubscribers.map((subscriber) => [subscriber._id.toString(), subscriber]));
+    const toResponse = (subscription: TopicSubscribersEntity, preferences?: SubscriptionPreferenceDto[]) =>
+      this.toSubscriptionResponse({
+        subscription,
+        subscriber: subscribersById.get(subscription._subscriberId.toString()),
+        topic,
+        preferences,
+      });
 
     const existingSubscriberIds = existingSubscriptions.map((sub) => sub._subscriberId.toString());
     let subscribersToCreate = foundSubscribers.filter((sub) => !existingSubscriberIds.includes(sub._id.toString()));
@@ -140,7 +167,6 @@ export class CreateSubscriptionsUsecase {
     }
 
     for (const subscription of existingSubscriptions) {
-      const subscriber = foundSubscribers.find((sub) => sub._id.toString() === subscription._subscriberId.toString());
       const preferences = await this.fetchPreferencesForSubscription(
         command,
         subscription,
@@ -148,41 +174,18 @@ export class CreateSubscriptionsUsecase {
         useContextFiltering
       );
 
-      subscriptionData.push({
-        _id: subscription._id.toString(),
-        identifier: subscription.identifier,
-        name: subscription.name,
-        topic: {
-          _id: topic._id,
-          key: topic.key,
-          name: topic.name,
-        },
-        subscriber: subscriber
-          ? {
-              _id: subscriber._id,
-              subscriberId: subscriber.subscriberId,
-              avatar: subscriber.avatar,
-              firstName: subscriber.firstName,
-              lastName: subscriber.lastName,
-              email: subscriber.email,
-              createdAt: subscriber.createdAt,
-              updatedAt: subscriber.updatedAt,
-            }
-          : null,
-        preferences,
-        contextKeys: subscription.contextKeys,
-        createdAt: subscription.createdAt ?? '',
-        updatedAt: subscription.updatedAt ?? '',
-      });
+      subscriptionData.push(toResponse(subscription, preferences));
     }
 
     if (subscribersToCreate.length > 0) {
-      const subscriptionsToCreate = this.buildSubscriptionEntity(
+      const subscriberIdsToCreate = new Set(subscribersToCreate.map((subscriber) => subscriber._id.toString()));
+      const subscriptionsToCreate = this.buildSubscriptionEntity({
         topic,
-        subscribersToCreate,
-        command.subscriptions,
-        contextKeys
-      );
+        requestedSubscriptions: requestedSubscriptions.filter((requested) =>
+          subscriberIdsToCreate.has(requested.subscriber._id.toString())
+        ),
+        contextKeys,
+      });
       const newSubscriptions = await this.topicSubscribersRepository.createSubscriptions(subscriptionsToCreate);
 
       if (newSubscriptions.failed && newSubscriptions.failed.length > 0) {
@@ -211,41 +214,13 @@ export class CreateSubscriptionsUsecase {
       }
 
       for (const subscription of newSubscriptions.created) {
-        const subscriber = foundSubscribers.find((sub) => sub._id.toString() === subscription._subscriberId.toString());
         const preferencesEntry = preferencesArray.find((entry) => entry.subscriptionId === subscription.identifier);
         const preferences = preferencesEntry?.preferences;
 
-        subscriptionData.push({
-          _id: subscription._id.toString(),
-          identifier: subscription.identifier,
-          name: subscription.name,
-          topic: {
-            _id: topic._id,
-            key: topic.key,
-            name: topic.name,
-          },
-          subscriber: subscriber
-            ? {
-                _id: subscriber._id,
-                subscriberId: subscriber.subscriberId,
-                avatar: subscriber.avatar,
-                firstName: subscriber.firstName,
-                lastName: subscriber.lastName,
-                email: subscriber.email,
-                createdAt: subscriber.createdAt,
-                updatedAt: subscriber.updatedAt,
-              }
-            : null,
-          preferences,
-          contextKeys: subscription.contextKeys,
-          createdAt: subscription.createdAt ?? '',
-          updatedAt: subscription.updatedAt ?? '',
-        });
+        subscriptionData.push(toResponse(subscription, preferences));
       }
 
       for (const subscription of newSubscriptions.updated) {
-        const subscriber = foundSubscribers.find((sub) => sub._id.toString() === subscription._subscriberId.toString());
-
         const preferences = await this.fetchPreferencesForSubscription(
           command,
           subscription,
@@ -253,32 +228,7 @@ export class CreateSubscriptionsUsecase {
           useContextFiltering
         );
 
-        subscriptionData.push({
-          _id: subscription._id.toString(),
-          identifier: subscription.identifier,
-          name: subscription.name,
-          topic: {
-            _id: topic._id,
-            key: topic.key,
-            name: topic.name,
-          },
-          subscriber: subscriber
-            ? {
-                _id: subscriber._id,
-                subscriberId: subscriber.subscriberId,
-                avatar: subscriber.avatar,
-                firstName: subscriber.firstName,
-                lastName: subscriber.lastName,
-                email: subscriber.email,
-                createdAt: subscriber.createdAt,
-                updatedAt: subscriber.updatedAt,
-              }
-            : null,
-          preferences,
-          contextKeys: subscription.contextKeys,
-          createdAt: subscription.createdAt ?? '',
-          updatedAt: subscription.updatedAt ?? '',
-        });
+        subscriptionData.push(toResponse(subscription, preferences));
       }
     }
 
@@ -290,6 +240,108 @@ export class CreateSubscriptionsUsecase {
         failed: errors.length,
       },
       errors: errors.length > 0 ? errors : undefined,
+    };
+  }
+
+  /** The single place that decides which identifier each subscriber is creating or looking up. */
+  private resolveRequestedSubscriptions({
+    topicKey,
+    foundSubscribers,
+    subscriptions,
+    contextKeys,
+  }: {
+    topicKey: string;
+    foundSubscribers: SubscriberEntity[];
+    subscriptions: CreateSubscriptionsCommand['subscriptions'];
+    contextKeys?: string[];
+  }): RequestedSubscription[] {
+    return foundSubscribers.map((subscriber) => {
+      const subscription = subscriptions.find((requested) => requested.subscriberId === subscriber.subscriberId);
+
+      return {
+        subscriber,
+        identifier:
+          subscription?.identifier ||
+          buildDefaultSubscriptionIdentifier(topicKey, subscriber.subscriberId, contextKeys),
+        name: subscription?.name,
+      };
+    });
+  }
+
+  /**
+   * A subscription counts as existing only when it belongs to the subscriber that requested its identifier.
+   * Identifiers can come from a subscriber session, so matching on the identifier alone is not enough.
+   */
+  private async findExistingSubscriptions({
+    command,
+    topic,
+    requestedSubscriptions,
+    contextKeys,
+    useContextFiltering,
+  }: {
+    command: CreateSubscriptionsCommand;
+    topic: TopicEntity;
+    requestedSubscriptions: RequestedSubscription[];
+    contextKeys: string[] | undefined;
+    useContextFiltering: boolean;
+  }): Promise<TopicSubscribersEntity[]> {
+    const requestedIdentifierBySubscriberId = new Map(
+      requestedSubscriptions.map(({ subscriber, identifier }) => [subscriber._id.toString(), identifier])
+    );
+
+    const candidates = await this.topicSubscribersRepository.find({
+      _environmentId: command.environmentId,
+      _organizationId: command.organizationId,
+      _topicId: topic._id,
+      _subscriberId: { $in: [...requestedIdentifierBySubscriberId.keys()] },
+      identifier: { $in: [...requestedIdentifierBySubscriberId.values()] },
+      ...this.topicSubscribersRepository.buildContextExactMatchQuery(contextKeys, { enabled: useContextFiltering }),
+    });
+
+    // The two $in filters also match a subscriber with an identifier another subscriber requested in the same batch.
+    return candidates.filter(
+      (subscription) =>
+        requestedIdentifierBySubscriberId.get(subscription._subscriberId.toString()) === subscription.identifier
+    );
+  }
+
+  private toSubscriptionResponse({
+    subscription,
+    subscriber,
+    topic,
+    preferences,
+  }: {
+    subscription: TopicSubscribersEntity;
+    subscriber: SubscriberEntity | undefined;
+    topic: TopicEntity;
+    preferences: SubscriptionPreferenceDto[] | undefined;
+  }): SubscriptionResponseDto {
+    return {
+      _id: subscription._id.toString(),
+      identifier: subscription.identifier,
+      name: subscription.name,
+      topic: {
+        _id: topic._id,
+        key: topic.key,
+        name: topic.name,
+        data: topic.data,
+      },
+      subscriber: subscriber
+        ? {
+            _id: subscriber._id,
+            subscriberId: subscriber.subscriberId,
+            avatar: subscriber.avatar,
+            firstName: subscriber.firstName,
+            lastName: subscriber.lastName,
+            email: subscriber.email,
+            createdAt: subscriber.createdAt,
+            updatedAt: subscriber.updatedAt,
+          }
+        : null,
+      preferences,
+      contextKeys: subscription.contextKeys,
+      createdAt: subscription.createdAt ?? '',
+      updatedAt: subscription.updatedAt ?? '',
     };
   }
 
@@ -321,7 +373,7 @@ export class CreateSubscriptionsUsecase {
           throw error;
         }
       }
-    } else if (command.name) {
+    } else if (command.renameExistingTopic && command.name) {
       topic = await this.topicRepository.findOneAndUpdate(
         {
           _id: topic._id,
@@ -339,6 +391,30 @@ export class CreateSubscriptionsUsecase {
     }
 
     return topic;
+  }
+
+  private validateSubscriptionIdentifiers(
+    subscriptions: Array<{ identifier?: string; subscriberId: string; name?: string }>
+  ): {
+    validSubscriptions: Array<{ identifier?: string; subscriberId: string; name?: string }>;
+    identifierErrors: SubscriptionErrorDto[];
+  } {
+    const identifierErrors: SubscriptionErrorDto[] = [];
+    const validSubscriptions = subscriptions.filter((subscription) => {
+      if (subscription.identifier && subscription.identifier.length > TOPIC_SUBSCRIPTION_IDENTIFIER_MAX_LENGTH) {
+        identifierErrors.push({
+          subscriberId: subscription.subscriberId,
+          code: 'INVALID_SUBSCRIPTION_IDENTIFIER',
+          message: `Subscription identifier must not exceed ${TOPIC_SUBSCRIPTION_IDENTIFIER_MAX_LENGTH} characters.`,
+        });
+
+        return false;
+      }
+
+      return true;
+    });
+
+    return { validSubscriptions, identifierErrors };
   }
 
   private validateTopicKey(key: string): void {
@@ -414,28 +490,26 @@ export class CreateSubscriptionsUsecase {
     return { validSubscribers, limitErrors };
   }
 
-  private buildSubscriptionEntity(
-    topic: TopicEntity,
-    subscribers: SubscriberEntity[],
-    subscriptions: Array<{ identifier?: string; subscriberId: string; name?: string }>,
-    contextKeys?: string[]
-  ): CreateTopicSubscribersEntity[] {
-    return subscribers.map((subscriber) => {
-      const subscription = subscriptions.find((sub) => sub.subscriberId === subscriber.subscriberId);
-      return {
-        _environmentId: subscriber._environmentId,
-        _organizationId: subscriber._organizationId,
-        _subscriberId: subscriber._id,
-        _topicId: topic._id,
-        topicKey: topic.key,
-        externalSubscriberId: subscriber.subscriberId,
-        identifier:
-          subscription?.identifier ||
-          buildDefaultSubscriptionIdentifier(topic.key, subscriber.subscriberId, contextKeys),
-        name: subscription?.name,
-        contextKeys: contextKeys,
-      };
-    });
+  private buildSubscriptionEntity({
+    topic,
+    requestedSubscriptions,
+    contextKeys,
+  }: {
+    topic: TopicEntity;
+    requestedSubscriptions: RequestedSubscription[];
+    contextKeys?: string[];
+  }): CreateTopicSubscribersEntity[] {
+    return requestedSubscriptions.map(({ subscriber, identifier, name }) => ({
+      _environmentId: subscriber._environmentId,
+      _organizationId: subscriber._organizationId,
+      _subscriberId: subscriber._id,
+      _topicId: topic._id,
+      topicKey: topic.key,
+      externalSubscriberId: subscriber.subscriberId,
+      identifier,
+      name,
+      contextKeys,
+    }));
   }
 
   private async fetchPreferencesForSubscription(

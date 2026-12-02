@@ -1,4 +1,5 @@
 import {
+  AgentRuntimeProviderIdEnum,
   ChatProviderIdEnum,
   ConfigConfiguration,
   CredentialsKeyEnum,
@@ -11,8 +12,19 @@ export function isDemoIntegration(providerId: string) {
   return (
     providerId === EmailProviderIdEnum.Novu ||
     providerId === SmsProviderIdEnum.Novu ||
-    providerId === ChatProviderIdEnum.Novu
+    providerId === ChatProviderIdEnum.Novu ||
+    providerId === AgentRuntimeProviderIdEnum.NovuAnthropic
   );
+}
+
+export function getDemoIntegrationTooltipMessage(providerId: string, channel?: string): string {
+  if (providerId === AgentRuntimeProviderIdEnum.NovuAnthropic) {
+    return 'This is a demo Claude provider for testing only, capped at 10 conversations per month and 100k tokens per conversation. Not suitable for production use.';
+  }
+
+  const unit = channel === 'email' ? 'emails' : 'sms';
+
+  return `This is a demo provider for testing purposes only and capped at 300 ${unit} per month. Not suitable for production use.`;
 }
 
 export function configurationToCredential(config: ConfigConfiguration): IConfigCredential {
@@ -34,6 +46,26 @@ export function configurationToCredential(config: ConfigConfiguration): IConfigC
 
 const OBJECT_CREDENTIAL_KEYS = new Set<string>([CredentialsKeyEnum.TlsOptions]);
 
+function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function credentialValueToInputString(value: unknown): string {
+  if (typeof value === 'string') {
+    return value;
+  }
+
+  if (value === undefined || value === null) {
+    return '';
+  }
+
+  if (typeof value === 'object') {
+    return JSON.stringify(value, null, 2);
+  }
+
+  return String(value);
+}
+
 export function cleanCredentials(credentials: Record<string, unknown>): Record<string, unknown> {
   const cleaned: Record<string, unknown> = {};
 
@@ -43,7 +75,8 @@ export function cleanCredentials(credentials: Record<string, unknown>): Record<s
     if (OBJECT_CREDENTIAL_KEYS.has(key) && typeof value === 'string') {
       try {
         const parsed = JSON.parse(value);
-        if (typeof parsed === 'object' && parsed !== null) {
+
+        if (isPlainJsonObject(parsed)) {
           cleaned[key] = parsed;
           continue;
         }

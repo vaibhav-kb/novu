@@ -5,9 +5,9 @@ import {
   ChannelConnectionEntity,
   ChannelConnectionRepository,
   EnforceEnvOrOrgIds,
+  type FilterQuery,
 } from '@novu/dal';
 import { DirectionEnum } from '@novu/shared';
-import { FilterQuery } from 'mongoose';
 import { ListChannelConnectionsCommand } from './list-channel-connections.command';
 
 @Injectable()
@@ -15,6 +15,7 @@ export class ListChannelConnections {
   constructor(private readonly channelConnectionRepository: ChannelConnectionRepository) {}
 
   @InstrumentUsecase()
+  // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: existing cursor-filter assembly is outside this import change
   async execute(command: ListChannelConnectionsCommand) {
     if (command.before && command.after) {
       throw new BadRequestException('Cannot specify both "before" and "after" cursors at the same time.');
@@ -25,8 +26,12 @@ export class ListChannelConnections {
       _organizationId: command.user.organizationId,
     };
 
-    if (command.subscriberId) {
-      filter.subscriberId = command.subscriberId;
+    if (command.connectionMode === 'subscriber') {
+      filter.subscriberId = command.subscriberId || { $ne: null };
+    } else if (command.connectionMode === 'shared') {
+      filter.subscriberId = null;
+    } else if (command.subscriberId) {
+      filter.$and = [...(filter.$and ?? []), { $or: [{ subscriberId: command.subscriberId }, { subscriberId: null }] }];
     }
 
     if (command.channel) {
@@ -42,8 +47,13 @@ export class ListChannelConnections {
     }
 
     if (command.contextKeys !== undefined) {
-      const contextQuery = this.channelConnectionRepository.buildContextExactMatchQuery(command.contextKeys);
-      filter.contextKeys = contextQuery.contextKeys;
+      // Apply context filter under `$and` so it survives the cursor-pagination
+      // helper, which sets its own top-level `$or` and would otherwise drop
+      // the `$or` form returned for the empty/default-context case.
+      filter.$and = [
+        ...(filter.$and ?? []),
+        this.channelConnectionRepository.buildContextExactMatchQuery(command.contextKeys),
+      ];
     }
 
     let channelConnection: ChannelConnectionEntity | null = null;

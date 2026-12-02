@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import {
+  CreateOrUpdateSubscriberUseCase,
   createHash,
   GetNovuProviderCredentials,
   GetNovuProviderCredentialsCommand,
@@ -12,8 +13,16 @@ import {
   IntegrationEntity,
   SubscriberRepository,
 } from '@novu/dal';
-import { ChatProviderIdEnum, ConnectionMode, ContextPayload, SLACK_AGENT_OAUTH_SCOPES } from '@novu/shared';
+import {
+  ChannelTypeEnum,
+  ChatProviderIdEnum,
+  ConnectionMode,
+  ContextPayload,
+  SLACK_AGENT_OAUTH_SCOPES,
+} from '@novu/shared';
 import { validateConnectionMode } from '../../../../channel-connections/usecases/channel-connection.utils';
+import { ensureSubscriberProvisioned } from '../../../../channel-connections/usecases/ensure-connect-dashboard-subscriber';
+import { areHexDigestsEqual } from '../../../../shared/helpers/timing-safe-equal';
 import { CHAT_OAUTH_CALLBACK_PATH } from '../chat-oauth.constants';
 import { encodeOAuthState, splitOAuthState } from '../chat-oauth-state.util';
 import { GenerateSlackOauthUrlCommand } from './generate-slack-oauth-url.command';
@@ -24,6 +33,8 @@ export type StateData = {
   identifier?: string;
   subscriberId?: string;
   context?: ContextPayload;
+  /** Trusted, session-validated context keys. When present the callback persists these directly. */
+  contextKeys?: string[];
   environmentId: string;
   organizationId: string;
   integrationIdentifier: string;
@@ -32,6 +43,8 @@ export type StateData = {
   mode?: OAuthMode;
   connectionMode?: ConnectionMode;
   autoLinkUser?: boolean;
+  /** `false` when the caller may not create or replace a shared connection. Absent means allowed: API-key callers and states minted before this field. */
+  canManageSharedConnections?: boolean;
 };
 
 export const SLACK_DEFAULT_OAUTH_SCOPES = [
@@ -41,6 +54,7 @@ export const SLACK_DEFAULT_OAUTH_SCOPES = [
   'groups:read',
   'users:read',
   'users:read.email',
+  'files:write',
 ] as const;
 
 export const SLACK_LINK_USER_OAUTH_SCOPES = ['identity.basic'] as const;
@@ -54,6 +68,7 @@ export class GenerateSlackOauthUrl {
     private getNovuProviderCredentials: GetNovuProviderCredentials,
     private subscriberRepository: SubscriberRepository,
     private agentIntegrationRepository: AgentIntegrationRepository,
+    private createOrUpdateSubscriber: CreateOrUpdateSubscriberUseCase,
     private logger: PinoLogger
   ) {
     this.logger.setContext(GenerateSlackOauthUrl.name);
@@ -64,18 +79,11 @@ export class GenerateSlackOauthUrl {
     await this.assertResourceExists(command);
 
     const { clientId } = await this.getIntegrationCredentials(command.integration);
-    const secureState = await this.createSecureState(
-      command.integration,
-      command.subscriberId,
-      command.context,
-      command.connectionIdentifier,
-      command.mode,
-      command.connectionMode,
-      command.autoLinkUser
-    );
+    const secureState = await this.createSecureState(command);
 
     const resolvedScope = command.mode === 'link_user' ? undefined : await this.resolveBotScopes(command);
 
+    // biome-ignore lint/style/noNonNullAssertion: Existing clientId assertion is outside this change.
     return this.getOAuthUrl(clientId!, secureState, resolvedScope, command.userScope, command.mode);
   }
 
@@ -107,7 +115,7 @@ export class GenerateSlackOauthUrl {
   }
 
   private validateSubscriberIdOrContext(command: GenerateSlackOauthUrlCommand): void {
-    const { subscriberId, scope, connectionMode, context } = command;
+    const { subscriberId, scope, connectionMode, context, contextKeys } = command;
 
     if (scope?.includes('incoming-webhook')) {
       if (!subscriberId) {
@@ -115,7 +123,7 @@ export class GenerateSlackOauthUrl {
       }
     }
 
-    validateConnectionMode({ connectionMode, subscriberId, context });
+    validateConnectionMode({ connectionMode, subscriberId, context, contextKeys });
   }
 
   private async assertResourceExists(command: GenerateSlackOauthUrlCommand) {
@@ -125,15 +133,13 @@ export class GenerateSlackOauthUrl {
       return;
     }
 
-    const found = await this.subscriberRepository.findOne({
+    await ensureSubscriberProvisioned({
       subscriberId,
-      _organizationId: organizationId,
-      _environmentId: environmentId,
+      environmentId,
+      organizationId,
+      subscriberRepository: this.subscriberRepository,
+      createOrUpdateSubscriber: this.createOrUpdateSubscriber,
     });
-
-    if (!found) throw new NotFoundException(`Subscriber not found: ${subscriberId}`);
-
-    return;
   }
 
   private async getOAuthUrl(
@@ -159,21 +165,19 @@ export class GenerateSlackOauthUrl {
     return `${this.SLACK_OAUTH_URL}${oauthParams.toString()}`;
   }
 
-  private async createSecureState(
-    integration: IntegrationEntity,
-    subscriberId?: string,
-    context?: ContextPayload,
-    connectionIdentifier?: string,
-    mode?: OAuthMode,
-    connectionMode?: ConnectionMode,
-    autoLinkUser?: boolean
-  ): Promise<string> {
-    const { _environmentId, _organizationId, identifier, providerId } = integration;
+  private async createSecureState(command: GenerateSlackOauthUrlCommand): Promise<string> {
+    const { subscriberId, context, connectionIdentifier, mode, connectionMode, autoLinkUser, contextKeys } = command;
+    const { _environmentId, _organizationId, identifier, providerId } = command.integration;
+
+    // A session-validated context is carried as trusted keys; drop the raw payload
+    // so a mismatched body.context can never ride along in the signed state.
+    const hasContextKeys = Boolean(contextKeys?.length);
 
     const stateData: StateData = {
       identifier: connectionIdentifier,
       subscriberId,
-      context,
+      context: hasContextKeys ? undefined : context,
+      contextKeys: hasContextKeys ? contextKeys : undefined,
       environmentId: _environmentId,
       organizationId: _organizationId,
       integrationIdentifier: identifier,
@@ -182,6 +186,7 @@ export class GenerateSlackOauthUrl {
       mode,
       connectionMode,
       autoLinkUser,
+      canManageSharedConnections: command.canManageSharedConnections,
     };
 
     const payload = JSON.stringify(stateData);
@@ -194,7 +199,20 @@ export class GenerateSlackOauthUrl {
 
     const base64EncodedState = encodeOAuthState(payload, signature);
 
-    this.logger.info({ stateData, base64EncodedState }, 'Slack OAuth secure state generated');
+    // Never log the full state or context — it can carry tenant identifiers and
+    // is signing material. Log only non-sensitive routing fields for tracing.
+    this.logger.info(
+      {
+        integrationIdentifier: stateData.integrationIdentifier,
+        providerId: stateData.providerId,
+        mode: stateData.mode,
+        connectionMode: stateData.connectionMode,
+        autoLinkUser: stateData.autoLinkUser,
+        hasContext: Boolean(stateData.context),
+        hasContextKeys: Boolean(stateData.contextKeys?.length),
+      },
+      'Slack OAuth secure state generated'
+    );
 
     return base64EncodedState;
   }
@@ -204,7 +222,7 @@ export class GenerateSlackOauthUrl {
       const { payload, signature } = splitOAuthState(state);
 
       const expectedSignature = createHash(environmentApiKey, payload);
-      if (signature !== expectedSignature) {
+      if (!areHexDigestsEqual(expectedSignature, signature)) {
         throw new Error('Invalid state signature');
       }
 
@@ -223,11 +241,16 @@ export class GenerateSlackOauthUrl {
   }
 
   static buildRedirectUri(): string {
-    if (!process.env.API_ROOT_URL) {
-      throw new Error('API_ROOT_URL environment variable is required');
+    // Must match exactly the redirect URL baked into the Slack app manifest
+    // (see slack-quick-setup.usecase.ts). When AGENT_API_HOSTNAME is set
+    // (typically a tunnel URL for local dev), both sides resolve to the
+    // tunnel; otherwise both fall back to API_ROOT_URL.
+    const rootUrl = process.env.AGENT_API_HOSTNAME ?? process.env.API_ROOT_URL;
+    if (!rootUrl) {
+      throw new Error('AGENT_API_HOSTNAME or API_ROOT_URL environment variable is required');
     }
 
-    const baseUrl = process.env.API_ROOT_URL.replace(/\/$/, ''); // Remove trailing slash
+    const baseUrl = rootUrl.replace(/\/$/, ''); // Remove trailing slash
 
     return `${baseUrl}${CHAT_OAUTH_CALLBACK_PATH}`;
   }
@@ -251,7 +274,7 @@ export class GenerateSlackOauthUrl {
   private async getDemoNovuSlackCredentials(integration: IntegrationEntity): Promise<ICredentialsEntity> {
     return await this.getNovuProviderCredentials.execute(
       GetNovuProviderCredentialsCommand.create({
-        channelType: integration.channel,
+        channelType: integration.channel ?? ChannelTypeEnum.CHAT,
         providerId: integration.providerId,
         environmentId: integration._environmentId,
         organizationId: integration._organizationId,

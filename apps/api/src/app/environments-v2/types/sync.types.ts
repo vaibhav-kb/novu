@@ -12,6 +12,8 @@ export enum ResourceTypeEnum {
 export enum DependencyReasonEnum {
   LAYOUT_REQUIRED_FOR_WORKFLOW = 'LAYOUT_REQUIRED_FOR_WORKFLOW',
   LAYOUT_EXISTS_IN_TARGET = 'LAYOUT_EXISTS_IN_TARGET',
+  AGENT_REQUIRED_FOR_WORKFLOW = 'AGENT_REQUIRED_FOR_WORKFLOW',
+  AGENT_EXISTS_IN_TARGET = 'AGENT_EXISTS_IN_TARGET',
 }
 
 export enum SyncActionEnum {
@@ -101,6 +103,8 @@ export interface IUserInfo {
   firstName: string;
   lastName?: string | null;
   externalId?: string;
+  /** Present when the user has no name, so the publish UI can still show who edited. */
+  email?: string | null;
 }
 
 export interface IResourceInfo {
@@ -116,7 +120,11 @@ export interface IResourceDiff {
   resourceType: ResourceTypeEnum;
   action: DiffActionEnum;
   diffs?: {
+    // biome-ignore lint/suspicious/noExplicitAny: a field snapshot is arbitrary workflow JSON
+    // biome-ignore lint/plugin: a field snapshot is arbitrary workflow JSON
     previous: Record<string, any> | null;
+    // biome-ignore lint/suspicious/noExplicitAny: a field snapshot is arbitrary workflow JSON
+    // biome-ignore lint/plugin: a field snapshot is arbitrary workflow JSON
     new: Record<string, any> | null;
   };
   // Step-specific fields

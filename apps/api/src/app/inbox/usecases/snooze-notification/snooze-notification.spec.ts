@@ -12,11 +12,13 @@ import {
   JobRepository,
   MessageEntity,
   MessageRepository,
+  NotificationRepository,
   OrganizationEntity,
 } from '@novu/dal';
 import { ApiServiceLevelEnum, ChannelTypeEnum, JobStatusEnum, SeverityLevelEnum } from '@novu/shared';
 import { expect } from 'chai';
 import sinon from 'sinon';
+import { GetSubscriber } from '../../../subscribers/usecases/get-subscriber';
 import { InboxNotificationDto } from '../../dtos/inbox-notification.dto';
 import { MarkNotificationAsCommand } from '../mark-notification-as/mark-notification-as.command';
 import { MarkNotificationAs } from '../mark-notification-as/mark-notification-as.usecase';
@@ -43,11 +45,14 @@ describe('SnoozeNotification', () => {
   let loggerMock: sinon.SinonStubbedInstance<PinoLogger>;
   let messageRepositoryMock: sinon.SinonStubbedInstance<MessageRepository>;
   let jobRepositoryMock: sinon.SinonStubbedInstance<JobRepository>;
+  let notificationRepositoryMock: sinon.SinonStubbedInstance<NotificationRepository>;
   let standardQueueServiceMock: sinon.SinonStubbedInstance<StandardQueueService>;
   let organizationRepositoryMock: sinon.SinonStubbedInstance<CommunityOrganizationRepository>;
   let createExecutionDetailsMock: sinon.SinonStubbedInstance<CreateExecutionDetails>;
   let markNotificationAsMock: sinon.SinonStubbedInstance<MarkNotificationAs>;
   let analyticsServiceMock: sinon.SinonStubbedInstance<AnalyticsService>;
+  let getSubscriberMock: sinon.SinonStubbedInstance<GetSubscriber>;
+  let stepRunV2WriterMock: { write: sinon.SinonStub };
 
   const mockMessage: MessageEntity = {
     _id: validNotificationId,
@@ -91,11 +96,14 @@ describe('SnoozeNotification', () => {
     loggerMock = sinon.createStubInstance(PinoLogger);
     messageRepositoryMock = sinon.createStubInstance(MessageRepository);
     jobRepositoryMock = sinon.createStubInstance(JobRepository);
+    notificationRepositoryMock = sinon.createStubInstance(NotificationRepository);
     standardQueueServiceMock = sinon.createStubInstance(StandardQueueService);
     organizationRepositoryMock = sinon.createStubInstance(CommunityOrganizationRepository);
     createExecutionDetailsMock = sinon.createStubInstance(CreateExecutionDetails);
     markNotificationAsMock = sinon.createStubInstance(MarkNotificationAs);
     analyticsServiceMock = sinon.createStubInstance(AnalyticsService);
+    getSubscriberMock = sinon.createStubInstance(GetSubscriber);
+    stepRunV2WriterMock = { write: sinon.stub() };
 
     // Mock the MarkNotificationAsCommand.create method
     sinon.stub(MarkNotificationAsCommand, 'create').returns({
@@ -116,11 +124,14 @@ describe('SnoozeNotification', () => {
       loggerMock as any,
       messageRepositoryMock as any,
       jobRepositoryMock as any,
+      notificationRepositoryMock as any,
       standardQueueServiceMock as any,
       organizationRepositoryMock as any,
       createExecutionDetailsMock as any,
       markNotificationAsMock as any,
-      analyticsServiceMock as any
+      analyticsServiceMock as any,
+      getSubscriberMock as any,
+      stepRunV2WriterMock as any
     );
 
     sinon.stub(JobRepository, 'createObjectId').returns('new-job-id');
@@ -140,6 +151,7 @@ describe('SnoozeNotification', () => {
 
     organizationRepositoryMock.findOne.resolves(orgEntity);
     standardQueueServiceMock.add.resolves();
+    getSubscriberMock.execute.resolves({ _id: validSubscriberId } as any);
     messageRepositoryMock.findOne.resolves(mockMessage);
   });
 
@@ -204,13 +216,90 @@ describe('SnoozeNotification', () => {
     expect(result).to.deep.equal(mockNotification);
     expect(jobRepositoryMock.create.calledOnce).to.be.true;
     const createCallArg = jobRepositoryMock.create.firstCall.args[0];
-    expect(createCallArg).to.have.property('status', JobStatusEnum.PENDING);
+    // DELAYED so RunJob's atomic claim (QUEUED|DELAYED only) can claim the unsnooze delivery
+    expect(createCallArg).to.have.property('status', JobStatusEnum.DELAYED);
     expect(createCallArg).to.have.property('delay').that.is.a('number');
     expect(createCallArg.payload).to.have.property('unsnooze', true);
 
     expect(markNotificationAsMock.execute.calledOnce).to.be.true;
     expect(standardQueueServiceMock.add.calledOnce).to.be.true;
     expect(createExecutionDetailsMock.execute.called).to.be.true;
+  });
+
+  it('persists the snooze end on the unsnooze job and writes the created job to step_runs_v2', async () => {
+    const command = createCommand(SNOOZE_DURATION.ONE_HOUR);
+
+    await snoozeNotification.execute(command);
+
+    expect(jobRepositoryMock.create.firstCall.args[0].waitUntil).to.equal(command.snoozeUntil.toISOString());
+    expect(stepRunV2WriterMock.write.calledOnceWithExactly(mockJob)).to.be.true;
+  });
+
+  it('does not write to step_runs_v2 when the snooze transaction fails', async () => {
+    const command = createCommand(SNOOZE_DURATION.ONE_HOUR);
+    markNotificationAsMock.execute.rejects(new Error('transaction aborted'));
+
+    try {
+      await snoozeNotification.execute(command);
+      expect.fail('Should have thrown');
+    } catch {
+      expect(stepRunV2WriterMock.write.called).to.be.false;
+    }
+  });
+
+  it('should enqueue the unsnooze job only after the transaction has closed', async () => {
+    const command = createCommand(SNOOZE_DURATION.ONE_DAY);
+    const sequence: string[] = [];
+    let transactionDepth = 0;
+    let transactionDepthAtEnqueue = -1;
+
+    // Mirrors session.withTransaction: the session stays open for the whole callback.
+    // @ts-expect-error Mocking the withTransaction method
+    messageRepositoryMock.withTransaction = sinon.stub().callsFake(async (callback) => {
+      transactionDepth += 1;
+      sequence.push('transaction:begin');
+      try {
+        return await callback();
+      } finally {
+        sequence.push('transaction:end');
+        transactionDepth -= 1;
+      }
+    });
+
+    jobRepositoryMock.create.callsFake(async () => {
+      sequence.push('job:create');
+
+      return mockJob;
+    });
+
+    markNotificationAsMock.execute.callsFake(async () => {
+      sequence.push('notification:snoozed');
+
+      return mockNotification;
+    });
+
+    standardQueueServiceMock.add.callsFake(async () => {
+      transactionDepthAtEnqueue = transactionDepth;
+      sequence.push('queue:add');
+    });
+
+    await snoozeNotification.execute(command);
+
+    /*
+     * Enqueueing is an external call - SQS, or a CreateSchedule round trip to
+     * EventBridge Scheduler for any snooze past the 900s delay cap. Doing it
+     * inside the transaction pins a Mongo connection and its locks for the
+     * length of that call, and an abort afterwards strands the schedule.
+     */
+    expect(standardQueueServiceMock.add.calledOnce).to.be.true;
+    expect(transactionDepthAtEnqueue).to.equal(0);
+    expect(sequence).to.deep.equal([
+      'transaction:begin',
+      'job:create',
+      'notification:snoozed',
+      'transaction:end',
+      'queue:add',
+    ]);
   });
 
   it('should enqueue job with correct parameters', async () => {

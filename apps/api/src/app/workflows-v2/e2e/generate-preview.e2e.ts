@@ -11,15 +11,32 @@ import {
   UpdateWorkflowDto,
   UpdateWorkflowDtoSteps,
   WorkflowCreationSourceEnum,
-  WorkflowResponseDto,
 } from '@novu/api/models/components';
-import { buildWorkflowSchema, DEFAULT_ARRAY_ELEMENTS, EmailControlType } from '@novu/application-generic';
+import {
+  buildActorSchema,
+  buildWorkflowSchema,
+  DEFAULT_ARRAY_ELEMENTS,
+  EmailControlType,
+} from '@novu/application-generic';
 import { EnvironmentRepository, NotificationTemplateEntity, NotificationTemplateRepository } from '@novu/dal';
-import { CronExpressionEnum, RedirectTargetEnum, StepTypeEnum, slugify } from '@novu/shared';
+import {
+  ChatProviderIdEnum,
+  CronExpressionEnum,
+  INTEGRATION_OVERRIDES_OUTPUT_KEY,
+  RedirectTargetEnum,
+  SECRET_MASK,
+  StepTypeEnum,
+  slugify,
+  ToolProviderIdEnum,
+} from '@novu/shared';
 import { UserSession } from '@novu/testing';
 import { expect } from 'chai';
 import { beforeEach } from 'mocha';
-import { initNovuClassSdkInternalAuth } from '../../shared/helpers/e2e/sdk/e2e-sdk.helper';
+import {
+  expectKnownSteps,
+  initNovuClassSdkInternalAuth,
+  KnownStepsWorkflowResponseDto,
+} from '../../shared/helpers/e2e/sdk/e2e-sdk.helper';
 import { fullCodeSnippet, previewPayloadExample } from '../maily-test-data';
 import { buildWorkflow } from '../workflow.controller.e2e';
 
@@ -27,6 +44,17 @@ const TEST_WORKFLOW_NAME = 'Test Workflow Name';
 const SUBJECT_TEST_PAYLOAD = '{{payload.subject.test.payload}}';
 const PLACEHOLDER_SUBJECT_INAPP = '{{payload.subject}}';
 const PLACEHOLDER_SUBJECT_INAPP_PAYLOAD_VALUE = 'this is the replacement text for the placeholder';
+
+const EXPECTED_MOCK_ACTOR_PREVIEW = {
+  firstName: 'Jane',
+  lastName: 'Actor',
+  email: 'actor@example.com',
+  phone: '+1234567890',
+  avatar: 'https://example.com/avatar.png',
+  locale: 'en_US',
+  timezone: 'America/New_York',
+  data: {},
+};
 
 describe('Workflow Step Preview - POST /:workflowId/step/:stepId/preview #novu-v2', async () => {
   let session: UserSession;
@@ -180,6 +208,7 @@ describe('Workflow Step Preview - POST /:workflowId/step/:stepId/preview #novu-v
             required: ['subscriberId'],
             additionalProperties: false,
           },
+          actor: buildActorSchema(undefined),
           steps: {
             type: 'object',
             properties: {},
@@ -271,6 +300,7 @@ describe('Workflow Step Preview - POST /:workflowId/step/:stepId/preview #novu-v
           timezone: 'America/New_York',
           data: {},
         },
+        actor: EXPECTED_MOCK_ACTOR_PREVIEW,
         payload: {
           placeholder: {
             body: 'This is a body',
@@ -471,6 +501,7 @@ describe('Workflow Step Preview - POST /:workflowId/step/:stepId/preview #novu-v
             required: ['subscriberId'],
             type: 'object',
           },
+          actor: buildActorSchema(undefined),
           steps: {
             type: 'object',
             properties: {},
@@ -533,6 +564,7 @@ describe('Workflow Step Preview - POST /:workflowId/step/:stepId/preview #novu-v
           timezone: 'America/New_York',
           data: {},
         },
+        actor: EXPECTED_MOCK_ACTOR_PREVIEW,
         payload: {
           placeholder: {
             body: 'Default body text',
@@ -691,7 +723,7 @@ describe('Workflow Step Preview - POST /:workflowId/step/:stepId/preview #novu-v
         },
       ],
     };
-    const { result: workflow } = await novuClient.workflows.create(createWorkflowDto);
+    const workflow = expectKnownSteps((await novuClient.workflows.create(createWorkflowDto)).result);
     const stepId = workflow.steps[0].id;
     const controlValues = {
       subject: 'Test Email Subject',
@@ -712,275 +744,6 @@ describe('Workflow Step Preview - POST /:workflowId/step/:stepId/preview #novu-v
 
     expect(result.result.preview.subject).to.contain('Test Email Subject');
     expect(result.result.preview.body).to.contain('Hello, John!');
-  });
-
-  it.skip('should generate preview for the email step with digest variables', async () => {
-    const { workflowId, emailStepDatabaseId } = await createWorkflowWithEmailLookingAtDigestResult();
-
-    // Helper function to validate digest event structure
-    const validateDigestEvents = (events: any[], expectedPayload: any) => {
-      expect(events).to.have.length(DEFAULT_ARRAY_ELEMENTS);
-      events.forEach((event) => {
-        expect(event).to.have.property('id').that.is.a('string');
-        expect(event).to.have.property('time').that.is.a('string');
-        expect(event).to.have.property('payload').that.deep.equals(expectedPayload);
-      });
-    };
-
-    // testing the steps.digest-step.events.length variable
-    const controlValues1 = {
-      body: '{"type":"doc","content":[{"type":"paragraph","attrs":{"textAlign":null,"showIfKey":null},"content":[{"type":"text","text":"events length "},{"type":"variable","attrs":{"id":"steps.digest-step.events.length","label":null,"fallback":null,"required":false,"aliasFor":null}},{"type":"text","text":" "}]},{"type":"paragraph","attrs":{"textAlign":null,"showIfKey":null},"content":[{"type":"text","text":" "}]}]}',
-      subject: 'events length',
-    };
-    const previewResponse1 = await novuClient.workflows.steps.generatePreview({
-      generatePreviewRequestDto: { controlValues: controlValues1, previewPayload: {} },
-      stepId: emailStepDatabaseId,
-      workflowId,
-    });
-    expect(previewResponse1.result.result.preview.body).to.contain(`events length ${DEFAULT_ARRAY_ELEMENTS}`);
-    validateDigestEvents(previewResponse1.result.previewPayloadExample.steps?.['digest-step'].events, {
-      foo: {
-        bar: {
-          first: 'example text',
-          baz: {
-            second: 'example text',
-          },
-        },
-      },
-      name: 'John Doe',
-      items: [
-        { foo: 'example text', bar: 'example text' },
-        { foo: 'example text', bar: 'example text' },
-        { foo: 'example text', bar: 'example text' },
-      ],
-      baz: 'example text',
-      paragraph_link: 'https://example.com',
-      heading_link: 'https://example.com',
-      blockquote_link: 'https://example.com',
-      bullet_link: 'https://example.com',
-      button_link: 'https://example.com',
-      image_variable: 'example text',
-      image_link: 'https://example.com',
-      inline_image_link: 'https://example.com',
-      inline_image_url: 'https://example.com',
-      numbered_link: 'https://example.com',
-      third: 'example text',
-    });
-
-    // testing the steps.digest-step.eventCount variable
-    const controlValues2 = {
-      body: '{"type":"doc","content":[{"type":"paragraph","attrs":{"textAlign":null,"showIfKey":null},"content":[{"type":"text","text":"eventCount "},{"type":"variable","attrs":{"id":"steps.digest-step.eventCount","label":null,"fallback":null,"required":false,"aliasFor":null}},{"type":"text","text":" "}]}]}',
-      subject: 'eventCount',
-    };
-    const previewResponse2 = await novuClient.workflows.steps.generatePreview({
-      generatePreviewRequestDto: { controlValues: controlValues2, previewPayload: {} },
-      stepId: emailStepDatabaseId,
-      workflowId,
-    });
-    expect(previewResponse2.result.result.preview.body).to.contain(`eventCount ${DEFAULT_ARRAY_ELEMENTS}`);
-    validateDigestEvents(previewResponse2.result.previewPayloadExample.steps?.['digest-step'].events, {
-      foo: {
-        bar: {
-          first: 'example text',
-          baz: {
-            second: 'example text',
-          },
-        },
-      },
-      name: 'John Doe',
-      items: [
-        { foo: 'example text', bar: 'example text' },
-        { foo: 'example text', bar: 'example text' },
-        { foo: 'example text', bar: 'example text' },
-      ],
-      baz: 'example text',
-      paragraph_link: 'https://example.com',
-      heading_link: 'https://example.com',
-      blockquote_link: 'https://example.com',
-      bullet_link: 'https://example.com',
-      button_link: 'https://example.com',
-      image_variable: 'example text',
-      image_link: 'https://example.com',
-      inline_image_link: 'https://example.com',
-      inline_image_url: 'https://example.com',
-      numbered_link: 'https://example.com',
-      third: 'example text',
-    });
-
-    // testing the steps.digest-step.events array and direct access to the first item
-    const controlValues3 = {
-      body: '{"type":"doc","content":[{"type":"paragraph","attrs":{"textAlign":null,"showIfKey":null},"content":[{"type":"variable","attrs":{"id":"steps.digest-step.events","label":null,"fallback":null,"required":false,"aliasFor":null}},{"type":"text","text":" "}]},{"type":"paragraph","attrs":{"textAlign":null,"showIfKey":null},"content":[{"type":"text","text":"single variable: {{steps.digest-step.events[0].payload.foo.bar.first}}"}]}]}',
-      subject: 'events',
-    };
-    const previewResponse3 = await novuClient.workflows.steps.generatePreview({
-      generatePreviewRequestDto: { controlValues: controlValues3, previewPayload: {} },
-      stepId: emailStepDatabaseId,
-      workflowId,
-    });
-    // Check that the body contains the digest events array structure without asserting exact times
-    expect(previewResponse3.result.result.preview.body).to.contain("'id':'example-id-1'");
-    expect(previewResponse3.result.result.preview.body).to.contain("'foo':{");
-    expect(previewResponse3.result.result.preview.body).to.contain("'time':");
-    // Count the number of events in the rendered output
-    const eventMatches = previewResponse3.result.result.preview.body.match(/'id':'example-id-\d+'/g);
-    expect(eventMatches).to.have.length(DEFAULT_ARRAY_ELEMENTS);
-    expect(previewResponse3.result.result.preview.body).to.contain('single variable: example text');
-    validateDigestEvents(previewResponse3.result.previewPayloadExample.steps?.['digest-step'].events, {
-      foo: {
-        bar: {
-          first: 'example text',
-          baz: {
-            second: 'example text',
-          },
-        },
-      },
-      name: 'John Doe',
-      items: [
-        { foo: 'example text', bar: 'example text' },
-        { foo: 'example text', bar: 'example text' },
-        { foo: 'example text', bar: 'example text' },
-      ],
-      baz: 'example text',
-      paragraph_link: 'https://example.com',
-      heading_link: 'https://example.com',
-      blockquote_link: 'https://example.com',
-      bullet_link: 'https://example.com',
-      button_link: 'https://example.com',
-      image_variable: 'example text',
-      image_link: 'https://example.com',
-      inline_image_link: 'https://example.com',
-      inline_image_url: 'https://example.com',
-      numbered_link: 'https://example.com',
-      third: 'example text',
-    });
-
-    // testing the steps.digest-step.events[0].payload.foo variable
-    const controlValues4 = {
-      body: '{"type":"doc","content":[{"type":"paragraph","attrs":{"textAlign":null,"showIfKey":null},"content":[{"type":"text","text":"single variable: {{steps.digest-step.events[0].payload.foo}} "}]}]}',
-      subject: 'events',
-    };
-    const previewResponse4 = await novuClient.workflows.steps.generatePreview({
-      generatePreviewRequestDto: { controlValues: controlValues4, previewPayload: {} },
-      stepId: emailStepDatabaseId,
-      workflowId,
-    });
-    expect(previewResponse4.result.result.preview.body).to.contain(
-      "single variable: {'bar':{'first':'example text','baz':{'second':'example text'}}}"
-    );
-    validateDigestEvents(previewResponse4.result.previewPayloadExample.steps?.['digest-step'].events, {
-      foo: {
-        bar: {
-          first: 'example text',
-          baz: {
-            second: 'example text',
-          },
-        },
-      },
-      name: 'John Doe',
-      items: [
-        { foo: 'example text', bar: 'example text' },
-        { foo: 'example text', bar: 'example text' },
-        { foo: 'example text', bar: 'example text' },
-      ],
-      baz: 'example text',
-      paragraph_link: 'https://example.com',
-      heading_link: 'https://example.com',
-      blockquote_link: 'https://example.com',
-      bullet_link: 'https://example.com',
-      button_link: 'https://example.com',
-      image_variable: 'example text',
-      image_link: 'https://example.com',
-      inline_image_link: 'https://example.com',
-      inline_image_url: 'https://example.com',
-      numbered_link: 'https://example.com',
-      third: 'example text',
-    });
-
-    // testing the countSummary and sentenceSummary variables
-    const controlValues5 = {
-      body: `{"type":"doc","content":[{"type":"paragraph","attrs":{"textAlign":null,"showIfKey":null},"content":[{"type":"variable","attrs":{"id":"steps.digest-step.eventCount | pluralize: 'notification', 'notifications'","label":null,"fallback":null,"required":false,"aliasFor":null}},{"type":"text","text":" "}]},{"type":"paragraph","attrs":{"textAlign":null,"showIfKey":null},"content":[{"type":"variable","attrs":{"id":"steps.digest-step.events | toSentence: 'payload.name', 2, 'other'","label":null,"fallback":null,"required":false,"aliasFor":null}},{"type":"text","text":" "}]}]}`,
-      subject: 'countSummary and sentenceSummary',
-    };
-    const previewResponse5 = await novuClient.workflows.steps.generatePreview({
-      generatePreviewRequestDto: { controlValues: controlValues5, previewPayload: {} },
-      stepId: emailStepDatabaseId,
-      workflowId,
-    });
-    expect(previewResponse5.result.result.preview.body).to.contain(`${DEFAULT_ARRAY_ELEMENTS} notifications`);
-    expect(previewResponse5.result.result.preview.body).to.contain(
-      `John Doe, John Doe, and ${DEFAULT_ARRAY_ELEMENTS - 2} other`
-    );
-    validateDigestEvents(previewResponse5.result.previewPayloadExample.steps?.['digest-step'].events, {
-      foo: {
-        bar: {
-          first: 'example text',
-          baz: {
-            second: 'example text',
-          },
-        },
-      },
-      name: 'John Doe',
-      items: [
-        { foo: 'example text', bar: 'example text' },
-        { foo: 'example text', bar: 'example text' },
-        { foo: 'example text', bar: 'example text' },
-      ],
-      baz: 'example text',
-      paragraph_link: 'https://example.com',
-      heading_link: 'https://example.com',
-      blockquote_link: 'https://example.com',
-      bullet_link: 'https://example.com',
-      button_link: 'https://example.com',
-      image_variable: 'example text',
-      image_link: 'https://example.com',
-      inline_image_link: 'https://example.com',
-      inline_image_url: 'https://example.com',
-      numbered_link: 'https://example.com',
-      third: 'example text',
-    });
-
-    // testing the digest block with 3 variables combining current and full variable
-    const controlValues6 = {
-      body: `{"type":"doc","content":[{"type":"section","attrs":{"borderRadius":0,"backgroundColor":"#FFFFFF","align":"left","borderWidth":0,"borderColor":"#e2e2e2","paddingTop":0,"paddingRight":0,"paddingBottom":0,"paddingLeft":0,"marginTop":0,"marginRight":0,"marginBottom":0,"marginLeft":0,"showIfKey":null},"content":[{"type":"repeat","attrs":{"each":"steps.digest-step.events","isUpdatingKey":false,"showIfKey":null,"iterations":5},"content":[{"type":"paragraph","attrs":{"textAlign":null,"showIfKey":null},"content":[{"type":"variable","attrs":{"id":"steps.digest-step.events.payload.foo.bar.first","label":null,"fallback":null,"required":false,"aliasFor":null}},{"type":"text","text":" "}]},{"type":"paragraph","attrs":{"textAlign":null,"showIfKey":null},"content":[{"type":"variable","attrs":{"id":"steps.digest-step.events.payload.foo.bar.baz.second","label":null,"fallback":null,"required":false,"aliasFor":null}},{"type":"text","text":" "}]},{"type":"paragraph","attrs":{"textAlign":null,"showIfKey":null},"content":[{"type":"variable","attrs":{"id":"current.payload.third","label":null,"fallback":null,"required":false,"aliasFor":"steps.digest-step.events.payload.third"}},{"type":"text","text":" "}]}]},{"type":"paragraph","attrs":{"textAlign":null,"showIfKey":null},"content":[{"type":"variable","attrs":{"id":"steps.digest-step.eventCount | minus: 5 | pluralize: 'more comment', ''","label":null,"fallback":null,"required":false,"aliasFor":null}}]}]}]}`,
-      subject: 'digest block',
-    };
-    const previewResponse6 = await novuClient.workflows.steps.generatePreview({
-      generatePreviewRequestDto: { controlValues: controlValues6, previewPayload: {} },
-      stepId: emailStepDatabaseId,
-      workflowId,
-    });
-    const countOccurrences = (str: string, searchStr: string) => (str.match(new RegExp(searchStr, 'g')) || []).length;
-    expect(countOccurrences(previewResponse6.result.result.preview.body, 'first')).to.equal(DEFAULT_ARRAY_ELEMENTS);
-    expect(countOccurrences(previewResponse6.result.result.preview.body, 'second')).to.equal(DEFAULT_ARRAY_ELEMENTS);
-    expect(countOccurrences(previewResponse6.result.result.preview.body, 'third')).to.equal(DEFAULT_ARRAY_ELEMENTS);
-    validateDigestEvents(previewResponse6.result.previewPayloadExample.steps?.['digest-step'].events, {
-      foo: {
-        bar: {
-          first: 'example text',
-          baz: {
-            second: 'example text',
-          },
-        },
-      },
-      name: 'John Doe',
-      items: [
-        { foo: 'example text', bar: 'example text' },
-        { foo: 'example text', bar: 'example text' },
-        { foo: 'example text', bar: 'example text' },
-      ],
-      baz: 'example text',
-      paragraph_link: 'https://example.com',
-      heading_link: 'https://example.com',
-      blockquote_link: 'https://example.com',
-      bullet_link: 'https://example.com',
-      button_link: 'https://example.com',
-      image_variable: 'example text',
-      image_link: 'https://example.com',
-      inline_image_link: 'https://example.com',
-      inline_image_url: 'https://example.com',
-      numbered_link: 'https://example.com',
-      third: 'example text',
-    });
   });
 
   it('should allow using the static text and variables as a link on the email editor components', async () => {
@@ -1352,23 +1115,6 @@ describe('Workflow Step Preview - POST /:workflowId/step/:stepId/preview #novu-v
   });
 
   describe('Hydration testing', () => {
-    it.skip(` should hydrate previous step in iterator email --> digest`, async () => {
-      const { workflowId, emailStepDatabaseId, digestStepId } = await createWorkflowWithEmailLookingAtDigestResult();
-      const requestDto = {
-        controlValues: getTestControlValues(digestStepId)[StepTypeEnum.EMAIL],
-        previewPayload: { payload: { subject: PLACEHOLDER_SUBJECT_INAPP_PAYLOAD_VALUE } },
-      };
-      const previewResponseDto = await generatePreview(novuClient, workflowId, emailStepDatabaseId, requestDto);
-      expect(previewResponseDto.result!.preview).to.exist;
-      expect(previewResponseDto.previewPayloadExample).to.exist;
-      expect(previewResponseDto.previewPayloadExample?.steps?.[digestStepId]).to.be.ok;
-      if (previewResponseDto.result!.type !== ChannelTypeEnum.Email) {
-        throw new Error('Expected email');
-      }
-      const preview = previewResponseDto.result!.preview.body;
-      expect(previewResponseDto.result!.preview.body).to.contain('{{item.payload.country}}');
-    });
-
     it(` should hydrate previous step in iterator sms looking at inApp`, async () => {
       const { workflowId, smsDatabaseStepId, inAppStepId } = await createWorkflowWithSmsLookingAtInAppResult();
       const requestDto = buildDtoNoPayload(StepTypeEnum.SMS, inAppStepId);
@@ -1459,6 +1205,281 @@ describe('Workflow Step Preview - POST /:workflowId/step/:stepId/preview #novu-v
         .exist;
 
       expect(previewResponseDto.result!.preview).to.deep.equal({ body: 'Hello, World! John' });
+    });
+
+    it('tool: should echo providerOverrides fields in the preview response', async () => {
+      // Use raw HTTP — @novu/api SDK Zod schemas do not include `tool` yet (internal-sdk lag).
+      // testAgent returns API DTO field names (`_id`), not SDK remapped `id`.
+      const createResponse = await session.testAgent.post('/v2/workflows').send({
+        __source: WorkflowCreationSourceEnum.Editor,
+        name: 'Tool Override Preview Workflow',
+        workflowId: `tool-override-preview-${randomUUID()}`,
+        description: 'Tool providerOverrides preview coverage',
+        active: true,
+        steps: [
+          {
+            name: 'Tool Test Step',
+            type: StepTypeEnum.TOOL,
+            controlValues: {
+              body: 'default text as',
+            },
+          },
+        ],
+      });
+      expect(createResponse.status).to.equal(201);
+
+      const workflowId = createResponse.body.data._id as string;
+      const stepDatabaseId = createResponse.body.data.steps[0]._id as string;
+      expect(workflowId).to.be.a('string');
+      expect(stepDatabaseId).to.be.a('string');
+
+      const requestDto = {
+        controlValues: {
+          body: 'default text as',
+          providerOverrides: {
+            [ToolProviderIdEnum.Opsgenie]: {
+              alias: 'asd',
+            },
+            [ToolProviderIdEnum.PagerDuty]: {
+              severity: 'warning',
+              links: [{ href: 'https://example.com', text: 'Runbook' }],
+            },
+          },
+        },
+      };
+
+      const previewResponse = await session.testAgent
+        .post(`/v2/workflows/${workflowId}/step/${stepDatabaseId}/preview`)
+        .send(requestDto);
+      expect(previewResponse.status).to.be.oneOf([200, 201]);
+
+      const previewResponseDto = previewResponse.body.data as GeneratePreviewResponseDto;
+      const preview = previewResponseDto.result!.preview as {
+        body?: string;
+        providerOverrides?: Record<string, Record<string, unknown>>;
+      };
+
+      expect(previewResponseDto.result!.type).to.equal(StepTypeEnum.TOOL);
+      expect(preview.body).to.equal('default text as');
+      expect(preview.providerOverrides?.[ToolProviderIdEnum.Opsgenie]).to.deep.equal({ alias: 'asd' });
+      expect(preview.providerOverrides?.[ToolProviderIdEnum.PagerDuty]).to.deep.equal({
+        severity: 'warning',
+        links: [{ href: 'https://example.com', text: 'Runbook' }],
+      });
+    });
+
+    it('tool: should echo Liquid-rendered integrationOverrides in the preview response', async () => {
+      const createResponse = await session.testAgent.post('/v2/workflows').send({
+        __source: WorkflowCreationSourceEnum.Editor,
+        name: 'Tool Integration Override Preview Workflow',
+        workflowId: `tool-integration-override-preview-${randomUUID()}`,
+        description: 'Tool integrationOverrides preview coverage',
+        active: true,
+        payloadSchema: {
+          type: 'object',
+          properties: {
+            alertType: { type: 'string' },
+            service: { type: 'string' },
+          },
+        },
+        steps: [
+          {
+            name: 'Tool Test Step',
+            type: StepTypeEnum.TOOL,
+            controlValues: {
+              body: 'default text as',
+            },
+          },
+        ],
+      });
+      expect(createResponse.status).to.equal(201);
+
+      const workflowId = createResponse.body.data._id as string;
+      const stepDatabaseId = createResponse.body.data.steps[0]._id as string;
+
+      const requestDto = {
+        controlValues: {
+          body: 'default text as',
+          providerOverrides: {
+            [ToolProviderIdEnum.Webhook]: {
+              alert_type: 'default',
+            },
+          },
+          integrationOverrides: {
+            [ToolProviderIdEnum.Webhook]: {
+              'prod-alerts': {
+                alert_type: '{{payload.alertType}}',
+                summary: 'Prod {{payload.service}}',
+              },
+            },
+            [ToolProviderIdEnum.Opsgenie]: {
+              'ops-primary': {
+                message: '{{payload.service}} is down',
+              },
+            },
+          },
+        },
+        previewPayload: {
+          payload: {
+            alertType: 'incident',
+            service: 'checkout',
+          },
+        },
+      };
+
+      const previewResponse = await session.testAgent
+        .post(`/v2/workflows/${workflowId}/step/${stepDatabaseId}/preview`)
+        .send(requestDto);
+      expect(previewResponse.status).to.be.oneOf([200, 201]);
+
+      const previewResponseDto = previewResponse.body.data as GeneratePreviewResponseDto;
+      const preview = previewResponseDto.result!.preview as {
+        body?: string;
+        providerOverrides?: Record<string, Record<string, unknown>>;
+        integrationOverrides?: Record<string, Record<string, Record<string, unknown>>>;
+      };
+
+      expect(previewResponseDto.result!.type).to.equal(StepTypeEnum.TOOL);
+      expect(preview.body).to.equal('default text as');
+      expect(preview.integrationOverrides).to.deep.equal({
+        [ToolProviderIdEnum.Webhook]: {
+          'prod-alerts': {
+            alert_type: 'incident',
+            summary: 'Prod checkout',
+          },
+        },
+        [ToolProviderIdEnum.Opsgenie]: {
+          'ops-primary': {
+            message: 'checkout is down',
+          },
+        },
+      });
+      expect(preview.providerOverrides).to.deep.equal({
+        [ToolProviderIdEnum.Webhook]: {
+          alert_type: 'default',
+        },
+      });
+      for (const providerOverride of Object.values(preview.providerOverrides ?? {})) {
+        expect(providerOverride).to.not.have.property(INTEGRATION_OVERRIDES_OUTPUT_KEY);
+      }
+    });
+
+    it('tool: should preview persisted integrationOverrides when the request has no control values', async () => {
+      const createResponse = await session.testAgent.post('/v2/workflows').send({
+        __source: WorkflowCreationSourceEnum.Editor,
+        name: 'Tool Persisted Integration Override Preview Workflow',
+        workflowId: `tool-persisted-integration-override-preview-${randomUUID()}`,
+        active: true,
+        payloadSchema: {
+          type: 'object',
+          properties: {
+            alertType: { type: 'string' },
+          },
+        },
+        steps: [
+          {
+            name: 'Tool Test Step',
+            type: StepTypeEnum.TOOL,
+            controlValues: {
+              body: 'default text as',
+            },
+            integrationOverrides: {
+              [ToolProviderIdEnum.Webhook]: {
+                'prod-alerts': {
+                  alert_type: '{{payload.alertType}}',
+                },
+              },
+            },
+          },
+        ],
+      });
+      expect(createResponse.status).to.equal(201);
+
+      const workflowId = createResponse.body.data._id as string;
+      const stepDatabaseId = createResponse.body.data.steps[0]._id as string;
+
+      const previewResponse = await session.testAgent
+        .post(`/v2/workflows/${workflowId}/step/${stepDatabaseId}/preview`)
+        .send({ previewPayload: { payload: { alertType: 'incident' } } });
+      expect(previewResponse.status).to.be.oneOf([200, 201]);
+
+      const previewResponseDto = previewResponse.body.data as GeneratePreviewResponseDto;
+      const preview = previewResponseDto.result!.preview as {
+        body?: string;
+        providerOverrides?: Record<string, Record<string, unknown>>;
+        integrationOverrides?: Record<string, Record<string, Record<string, unknown>>>;
+      };
+
+      expect(previewResponseDto.result!.type).to.equal(StepTypeEnum.TOOL);
+      expect(preview.body).to.equal('default text as');
+      expect(preview.integrationOverrides).to.deep.equal({
+        [ToolProviderIdEnum.Webhook]: {
+          'prod-alerts': {
+            alert_type: 'incident',
+          },
+        },
+      });
+      expect(preview.providerOverrides).to.equal(undefined);
+    });
+
+    it('chat: should echo providerOverrides fields in the preview response', async () => {
+      // Use raw HTTP — @novu/api SDK Zod schemas do not include chat providerOverrides yet (internal-sdk lag).
+      const createResponse = await session.testAgent.post('/v2/workflows').send({
+        __source: WorkflowCreationSourceEnum.Editor,
+        name: 'Chat Override Preview Workflow',
+        workflowId: `chat-override-preview-${randomUUID()}`,
+        description: 'Chat providerOverrides preview coverage',
+        active: true,
+        steps: [
+          {
+            name: 'Chat Test Step',
+            type: StepTypeEnum.CHAT,
+            controlValues: {
+              body: 'default text as',
+            },
+          },
+        ],
+      });
+      expect(createResponse.status).to.equal(201);
+
+      const workflowId = createResponse.body.data._id as string;
+      const stepDatabaseId = createResponse.body.data.steps[0]._id as string;
+
+      const requestDto = {
+        controlValues: {
+          body: 'default text as',
+          providerOverrides: {
+            [ChatProviderIdEnum.Slack]: {
+              text: 'slack specific text',
+              blocks: [{ type: 'divider' }],
+            },
+            [ChatProviderIdEnum.Discord]: {
+              content: 'discord specific text',
+            },
+          },
+        },
+      };
+
+      const previewResponse = await session.testAgent
+        .post(`/v2/workflows/${workflowId}/step/${stepDatabaseId}/preview`)
+        .send(requestDto);
+      expect(previewResponse.status).to.be.oneOf([200, 201]);
+
+      const previewResponseDto = previewResponse.body.data as GeneratePreviewResponseDto;
+      const preview = previewResponseDto.result!.preview as {
+        body?: string;
+        providerOverrides?: Record<string, Record<string, unknown>>;
+      };
+
+      expect(previewResponseDto.result!.type).to.equal(StepTypeEnum.CHAT);
+      expect(preview.body).to.equal('default text as');
+      expect(preview.providerOverrides?.[ChatProviderIdEnum.Slack]).to.deep.equal({
+        text: 'slack specific text',
+        blocks: [{ type: 'divider' }],
+      });
+      expect(preview.providerOverrides?.[ChatProviderIdEnum.Discord]).to.deep.equal({
+        content: 'discord specific text',
+      });
     });
 
     it('email: should match the body in the preview response', async () => {
@@ -1558,6 +1579,43 @@ describe('Workflow Step Preview - POST /:workflowId/step/:stepId/preview #novu-v
   });
 
   describe('payload sanitation', () => {
+    it('should mask secret environment variables in preview output (VULN-082)', async () => {
+      const secretValue = `sk_live_preview_exfil_${randomUUID()}`;
+      const publicValue = 'https://cdn.example.com';
+
+      const createSecretResponse = await session.testAgent.post('/v1/environment-variables').send({
+        key: 'PREVIEW_STRIPE_SECRET',
+        isSecret: true,
+        values: [{ _environmentId: session.environment._id, value: secretValue }],
+      });
+      expect(createSecretResponse.status).to.equal(200);
+
+      const createPublicResponse = await session.testAgent.post('/v1/environment-variables').send({
+        key: 'PREVIEW_CDN_URL',
+        isSecret: false,
+        values: [{ _environmentId: session.environment._id, value: publicValue }],
+      });
+      expect(createPublicResponse.status).to.equal(200);
+
+      const { stepDatabaseId, workflowId } = await createWorkflowAndReturnId(novuClient, StepTypeEnum.SMS);
+      const previewResponseDto = await generatePreview(novuClient, workflowId, stepDatabaseId, {
+        controlValues: {
+          body: 'secret={{env.PREVIEW_STRIPE_SECRET}} public={{env.PREVIEW_CDN_URL}}',
+        },
+      });
+
+      expect(previewResponseDto.result!.preview).to.exist;
+      if (previewResponseDto.result!.type !== 'sms') {
+        throw new Error('Expected sms');
+      }
+
+      const previewBody = previewResponseDto.result!.preview.body;
+      expect(previewBody).to.include(publicValue);
+      expect(previewBody).to.include(SECRET_MASK);
+      expect(previewBody).to.not.include(secretValue);
+      expect(JSON.stringify(previewResponseDto)).to.not.include(secretValue);
+    });
+
     it('Should produce a correct payload when pipe is used etc {{payload.variable | upper}}', async () => {
       const { stepDatabaseId, workflowId } = await createWorkflowAndReturnId(novuClient, StepTypeEnum.SMS);
       const requestDto = {
@@ -1594,7 +1652,7 @@ describe('Workflow Step Preview - POST /:workflowId/step/:stepId/preview #novu-v
           additionalProperties: false,
         },
       });
-      const novuRestResult = await novuClient.workflows.create(createDto);
+      const createdWorkflow = expectKnownSteps((await novuClient.workflows.create(createDto)).result);
       const controlValues = {
         subject: `{{subscriber.firstName}} Hello, World! ${PLACEHOLDER_SUBJECT_INAPP}`,
         body: `Hello, World! {{payload.placeholder.body}}`,
@@ -1611,15 +1669,15 @@ describe('Workflow Step Preview - POST /:workflowId/step/:stepId/preview #novu-v
           url: '   ',
         },
       };
-      const workflowSlug = novuRestResult.result?.slug;
-      const stepSlug = novuRestResult.result?.steps[0].slug;
+      const workflowSlug = createdWorkflow.slug;
+      const stepSlug = createdWorkflow.steps[0].slug;
       const stepDataDto = await updateWorkflow(workflowSlug, {
-        ...mapResponseToUpdateDto(novuRestResult.result),
+        ...mapResponseToUpdateDto(createdWorkflow),
         steps: [
           {
-            type: novuRestResult.result.steps[0].type as any,
-            name: novuRestResult.result.steps[0].name,
-            id: novuRestResult.result.steps[0].id,
+            type: createdWorkflow.steps[0].type as any,
+            name: createdWorkflow.steps[0].name,
+            id: createdWorkflow.steps[0].id,
             ...buildInAppControlValueWithAPlaceholderInTheUrl(),
           },
         ],
@@ -1724,13 +1782,13 @@ describe('Workflow Step Preview - POST /:workflowId/step/:stepId/preview #novu-v
     });
   });
 
-  async function updateWorkflow(id: string, workflow: UpdateWorkflowDto): Promise<WorkflowResponseDto> {
+  async function updateWorkflow(id: string, workflow: UpdateWorkflowDto): Promise<KnownStepsWorkflowResponseDto> {
     const res = await novuClient.workflows.update(workflow, id);
 
-    return res.result;
+    return expectKnownSteps(res.result);
   }
 
-  function mapResponseToUpdateDto(workflowResponse: WorkflowResponseDto): UpdateWorkflowDto {
+  function mapResponseToUpdateDto(workflowResponse: KnownStepsWorkflowResponseDto): UpdateWorkflowDto {
     return {
       ...workflowResponse,
       steps: workflowResponse.steps.map(
@@ -1923,12 +1981,12 @@ describe('Workflow Step Preview - POST /:workflowId/step/:stepId/preview #novu-v
         },
       ],
     };
-    const workflowResult = await novuClient.workflows.create(createWorkflowDto);
+    const workflow = expectKnownSteps((await novuClient.workflows.create(createWorkflowDto)).result);
 
     return {
-      workflowId: workflowResult.result.id,
-      emailStepDatabaseId: workflowResult.result.steps[1].id,
-      digestStepId: workflowResult.result.steps[0].stepId,
+      workflowId: workflow.id,
+      emailStepDatabaseId: workflow.steps[1].id,
+      digestStepId: workflow.steps[0].stepId,
     };
   }
 
@@ -1958,19 +2016,19 @@ describe('Workflow Step Preview - POST /:workflowId/step/:stepId/preview #novu-v
         },
       ],
     };
-    const workflowResult = await novuClient.workflows.create(createWorkflowDto);
+    const workflow = expectKnownSteps((await novuClient.workflows.create(createWorkflowDto)).result);
 
     return {
-      workflowId: workflowResult.result.id,
-      smsDatabaseStepId: workflowResult.result.steps[1].id,
-      inAppStepId: workflowResult.result.steps[0].stepId,
+      workflowId: workflow.id,
+      smsDatabaseStepId: workflow.steps[1].id,
+      inAppStepId: workflow.steps[0].stepId,
     };
   }
 
   async function createWorkflow(
     overrides: Partial<NotificationTemplateEntity> = {},
     payloadSchema?: any
-  ): Promise<WorkflowResponseDto> {
+  ): Promise<KnownStepsWorkflowResponseDto> {
     const createWorkflowDto: CreateWorkflowDto = {
       source: WorkflowCreationSourceEnum.Editor,
       name: TEST_WORKFLOW_NAME,
@@ -2011,7 +2069,7 @@ describe('Workflow Step Preview - POST /:workflowId/step/:stepId/preview #novu-v
       }
     );
 
-    return res.result;
+    return expectKnownSteps(res.result);
   }
 
   /**
@@ -2034,7 +2092,9 @@ describe('Workflow Step Preview - POST /:workflowId/step/:stepId/preview #novu-v
         _id: session.environment._id,
       },
       {
-        bridge: { url: `http://localhost:${process.env.PORT}/v1/environments/${session.environment._id}/bridge` },
+        bridge: {
+          url: `http://127.0.0.1:${process.env.PORT}/v1/environments/${session.environment._id}/bridge`,
+        },
       }
     );
   }
@@ -2050,6 +2110,7 @@ function buildEmailControlValuesPayload(): EmailControlType {
   return {
     subject: `Hello, World! ${SUBJECT_TEST_PAYLOAD}`,
     body: JSON.stringify(fullCodeSnippet()),
+    editorType: 'block',
     disableOutputSanitization: false,
   };
 }
@@ -2224,12 +2285,12 @@ export async function createWorkflowAndReturnId(workflowsClient: Novu, type: Ste
     },
   });
   createWorkflowDto.steps[0].type = type as any;
-  const workflowResult = await workflowsClient.workflows.create(createWorkflowDto);
+  const workflow = expectKnownSteps((await workflowsClient.workflows.create(createWorkflowDto)).result);
 
   return {
-    workflowId: workflowResult.result.id,
-    stepDatabaseId: workflowResult.result.steps[0].id,
-    stepId: workflowResult.result.steps[0].stepId,
+    workflowId: workflow.id,
+    stepDatabaseId: workflow.steps[0].id,
+    stepId: workflow.steps[0].stepId,
   };
 }
 

@@ -1,8 +1,9 @@
 import { createParamDecorator, UnauthorizedException } from '@nestjs/common';
 import { UserSession } from '@novu/application-generic';
 import { SubscriberEntity } from '@novu/dal';
-import { ApiAuthSchemeEnum } from '@novu/shared';
+import { ApiAuthSchemeEnum, SubscriberSessionAuthMethodEnum } from '@novu/shared';
 import jwt from 'jsonwebtoken';
+import { SubscriberTokenScopeEnum } from '../services/novu-tokens.service';
 
 export { UserSession };
 
@@ -11,10 +12,12 @@ export interface SubscriberSession extends SubscriberEntity {
   environmentId: string;
   contextKeys: string[];
   scheme: ApiAuthSchemeEnum;
+  authMethod?: SubscriberSessionAuthMethodEnum.TOKEN;
+  scope?: SubscriberTokenScopeEnum[];
 }
 
 export const SubscriberSession = createParamDecorator((data, ctx) => {
-  const req = ctx.getType() === 'graphql' ? ctx.getArgs()[2].req : ctx.switchToHttp().getRequest();
+  const req = (ctx.getType() as string) === 'graphql' ? ctx.getArgs()[2].req : ctx.switchToHttp().getRequest();
 
   if (req.user) {
     return req.user;

@@ -1,4 +1,5 @@
 import { CredentialsKeyEnum } from '../../../types';
+import { AWS_CLAUDE_COMMERCIAL_REGIONS } from '../../aws-claude-regions';
 import { IConfigCredential } from '../provider.interface';
 
 const mailConfigBase: IConfigCredential[] = [
@@ -114,6 +115,26 @@ export const mandrillConfig: IConfigCredential[] = [
   ...mailConfigBase,
 ];
 
+function isPlainJsonObject(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isTlsOptionsValue(value: unknown): boolean {
+  if (value == null || value === '') {
+    return true;
+  }
+
+  if (typeof value === 'string') {
+    try {
+      return isPlainJsonObject(JSON.parse(value));
+    } catch {
+      return false;
+    }
+  }
+
+  return isPlainJsonObject(value);
+}
+
 export const nodemailerConfig: IConfigCredential[] = [
   {
     key: CredentialsKeyEnum.User,
@@ -160,8 +181,19 @@ export const nodemailerConfig: IConfigCredential[] = [
   {
     key: CredentialsKeyEnum.TlsOptions,
     displayName: 'TLS options',
-    type: 'string',
+    description: 'One JSON object of Node.js TLS settings. Used only when Secure is on.',
+    placeholder: '{"minVersion":"TLSv1.2"}',
+    type: 'textarea',
     required: false,
+    validation: {
+      validate: (value: string) => {
+        if (isTlsOptionsValue(value)) {
+          return true;
+        }
+
+        return 'TLS options must be a JSON object.';
+      },
+    },
   },
   {
     key: CredentialsKeyEnum.Domain,
@@ -223,6 +255,16 @@ export const sendgridConfig: IConfigCredential[] = [
 ];
 
 export const resendConfig: IConfigCredential[] = [
+  {
+    key: CredentialsKeyEnum.ApiKey,
+    displayName: 'API Key',
+    type: 'string',
+    required: true,
+  },
+  ...mailConfigBase,
+];
+
+export const anypostConfig: IConfigCredential[] = [
   {
     key: CredentialsKeyEnum.ApiKey,
     displayName: 'API Key',
@@ -312,6 +354,13 @@ export const sesConfig: IConfigCredential[] = [
     displayName: 'Region',
     type: 'string',
     required: true,
+  },
+  {
+    key: CredentialsKeyEnum.ConfigurationSetName,
+    displayName: 'Configuration Set Name',
+    description: 'The name of the SES Configuration Set to apply to sent emails',
+    type: 'string',
+    required: false,
   },
   ...mailConfigBase,
 ];
@@ -475,10 +524,47 @@ export const twilioConfig: IConfigCredential[] = [
     required: true,
   },
   {
+    key: CredentialsKeyEnum.AuthMethod,
+    displayName: 'Authentication method',
+    description:
+      'Use an API key to avoid sharing your account auth token. The key needs permission to create messages.',
+    type: 'dropdown',
+    required: false,
+    value: null,
+    dropdown: [
+      { name: 'Auth token', value: null },
+      { name: 'API key', value: 'apiKey' },
+    ],
+  },
+  {
     key: CredentialsKeyEnum.Token,
     displayName: 'Auth token',
     type: 'string',
     required: true,
+  },
+  {
+    key: CredentialsKeyEnum.ApiKey,
+    displayName: 'API Key SID',
+    type: 'string',
+    required: true,
+  },
+  {
+    key: CredentialsKeyEnum.SecretKey,
+    displayName: 'API Key Secret',
+    type: 'string',
+    required: true,
+  },
+  {
+    key: CredentialsKeyEnum.Region,
+    displayName: 'Data residency region',
+    description: 'Select EU if your Twilio account uses EU data residency (IE1). Use region-specific credentials.',
+    type: 'dropdown',
+    required: false,
+    value: 'us',
+    dropdown: [
+      { name: 'US (default)', value: 'us' },
+      { name: 'EU (Ireland)', value: 'eu' },
+    ],
   },
   ...smsConfigBase,
 ];
@@ -885,7 +971,7 @@ export const brazeEmailConfig: IConfigCredential[] = [
   },
   {
     key: CredentialsKeyEnum.AppID,
-    displayName: 'Base URL',
+    displayName: 'App ID',
     type: 'string',
     required: true,
   },
@@ -989,6 +1075,20 @@ export const emailWebhookConfig: IConfigCredential[] = [
     description: 'the secret used to sign webhooks calls',
     required: true,
   },
+  {
+    key: CredentialsKeyEnum.HmacSecretKeyEncoding,
+    displayName: 'Secret Hmac Key Encoding',
+    type: 'dropdown',
+    description:
+      'how the Secret Hmac Key is interpreted when signing webhook calls — Base-64/HEX for binary keys (e.g. AWS KMS)',
+    required: false,
+    value: 'text',
+    dropdown: [
+      { name: 'Text', value: 'text' },
+      { name: 'Base-64', value: 'base64' },
+      { name: 'HEX', value: 'hex' },
+    ],
+  },
   ...mailConfigBase,
 ];
 
@@ -1020,6 +1120,9 @@ export const novuInAppConfig: IConfigCredential[] = [
     },
   },
 ];
+
+/** Mirrors Inbox HMAC toggle — optional per-session agent authorization for Web Chat. */
+export const novuWebChatConfig: IConfigCredential[] = novuInAppConfig;
 
 export const sendchampConfig: IConfigCredential[] = [
   {
@@ -1315,6 +1418,73 @@ export const whatsAppBusinessConfig: IConfigCredential[] = [
   },
 ];
 
+export const sendblueConfig: IConfigCredential[] = [
+  {
+    key: CredentialsKeyEnum.ApiKey,
+    displayName: 'API Key',
+    description: 'Your Sendblue API key',
+    type: 'string',
+    required: true,
+  },
+  {
+    key: CredentialsKeyEnum.SecretKey,
+    displayName: 'Secret Key',
+    description: 'Your Sendblue secret key',
+    type: 'string',
+    required: true,
+  },
+  {
+    key: CredentialsKeyEnum.From,
+    displayName: 'From Number',
+    description: 'One of your registered Sendblue phone numbers to send messages from, in E.164 format',
+    type: 'string',
+    required: true,
+  },
+  {
+    key: CredentialsKeyEnum.Token,
+    displayName: 'Webhook Secret',
+    description: 'Auto-generated by Novu — used to verify inbound Sendblue webhook signatures',
+    type: 'string',
+    required: false,
+    hidden: true,
+  },
+];
+
+export const photonImessageConfig: IConfigCredential[] = [
+  {
+    key: CredentialsKeyEnum.ApiKey,
+    displayName: 'Project ID',
+    description: 'Your Photon project ID from app.photon.codes',
+    type: 'string',
+    required: true,
+  },
+  {
+    key: CredentialsKeyEnum.SecretKey,
+    displayName: 'Project Secret',
+    description: 'Your Photon project secret from app.photon.codes',
+    type: 'string',
+    required: true,
+  },
+  {
+    key: CredentialsKeyEnum.Token,
+    displayName: 'Webhook Signing Secret',
+    description:
+      'Issued by Photon when the inbound webhook is registered — filled in automatically by "Configure webhook", or paste it here after adding the webhook manually in the Photon dashboard',
+    type: 'string',
+    required: false,
+  },
+];
+
+export const lineConfig: IConfigCredential[] = [
+  {
+    key: CredentialsKeyEnum.ApiToken,
+    displayName: 'Channel Access Token',
+    description: 'Your LINE Channel Access Token from the LINE Developers Console',
+    type: 'string',
+    required: true,
+  },
+];
+
 export const mobishastraConfig: IConfigCredential[] = [
   {
     key: CredentialsKeyEnum.BaseUrl,
@@ -1453,4 +1623,202 @@ export const cmTelecomConfig: IConfigCredential[] = [
     required: true,
   },
   ...smsConfigBase,
+];
+
+export const ruachSmsConfig: IConfigCredential[] = [
+  {
+    key: CredentialsKeyEnum.ApiKey,
+    displayName: 'API Key',
+    description: 'Your Ruach SMS API key',
+    type: 'string',
+    required: true,
+  },
+  {
+    key: CredentialsKeyEnum.ClientId,
+    displayName: 'Client ID',
+    description: 'Your Ruach SMS client identifier',
+    type: 'string',
+    required: true,
+  },
+  ...smsConfigBase,
+];
+
+export const telegramConfig: IConfigCredential[] = [
+  {
+    key: CredentialsKeyEnum.ApiToken,
+    displayName: 'Bot Token',
+    description:
+      'Create a bot in Telegram by chatting with BotFather, then paste the HTTP API token it gives you here.',
+    type: 'string',
+    required: true,
+    links: [{ text: 'BotFather', url: 'https://t.me/botfather' }],
+  },
+];
+
+export const webexMessagingConfig: IConfigCredential[] = [
+  {
+    key: CredentialsKeyEnum.ClientId,
+    displayName: 'Client ID',
+    description: 'Webex integration client ID used for OAuth authorization.',
+    type: 'string',
+    required: true,
+    links: [{ text: 'Webex integrations', url: 'https://developer.webex.com/docs/integrations' }],
+  },
+  {
+    key: CredentialsKeyEnum.SecretKey,
+    displayName: 'Client Secret',
+    description: 'Webex integration client secret used to exchange OAuth authorization codes.',
+    type: 'string',
+    required: true,
+  },
+  {
+    key: CredentialsKeyEnum.RedirectUrl,
+    displayName: 'Redirect URL',
+    description: 'Redirect after the Webex OAuth flow finishes. If omitted, Novu shows a success page.',
+    type: 'string',
+    required: false,
+  },
+  {
+    key: CredentialsKeyEnum.BaseUrl,
+    displayName: 'Base URL',
+    description: 'Optional Webex API base URL. Leave empty to use https://webexapis.com/v1.',
+    placeholder: 'https://webexapis.com/v1',
+    type: 'text',
+    required: false,
+  },
+];
+
+// ─── Agent Runtime Providers ─────────────────────────────────────────────────
+
+export const anthropicAgentConfig: IConfigCredential[] = [
+  {
+    key: CredentialsKeyEnum.ApiKey,
+    displayName: 'Anthropic API Key',
+    description: 'Your Anthropic API key. Used to authenticate with the Anthropic platform.',
+    placeholder: 'sk-ant-...',
+    type: 'string',
+    required: true,
+  },
+  {
+    key: CredentialsKeyEnum.ExternalEnvironmentId,
+    displayName: 'Anthropic Environment ID',
+    description: 'The Anthropic environment ID auto-provisioned for this integration. Read-only.',
+    type: 'string',
+    required: false,
+  },
+];
+
+export const anthropicAwsAgentConfig: IConfigCredential[] = [
+  {
+    key: CredentialsKeyEnum.Region,
+    displayName: 'AWS Region',
+    description: 'The AWS region where your Claude Platform workspace is provisioned.',
+    type: 'dropdown',
+    required: true,
+    dropdown: AWS_CLAUDE_COMMERCIAL_REGIONS.map((region) => ({ name: region, value: region })),
+  },
+  {
+    key: CredentialsKeyEnum.ApiKey,
+    displayName: 'AWS API Key',
+    description: 'API key generated in the AWS Console under Claude Platform on AWS.',
+    type: 'string',
+    required: true,
+  },
+  {
+    key: CredentialsKeyEnum.ExternalWorkspaceId,
+    displayName: 'Workspace ID',
+    description: 'Claude Platform on AWS workspace ID (`wrkspc_…`). Required for agent runtime dispatch.',
+    type: 'string',
+    required: true,
+  },
+  {
+    key: CredentialsKeyEnum.ExternalEnvironmentId,
+    displayName: 'Environment ID',
+    description: 'The environment ID auto-provisioned for this integration. Read-only.',
+    type: 'string',
+    required: false,
+  },
+];
+
+/**
+ * PagerDuty is routed per subscriber — the routing key and region live on the
+ * per-subscriber `ChannelConnection.auth`, provisioned via
+ * `POST /v1/channel-endpoints` with `type: pagerduty_service`. The env-level
+ * integration record is an anchor only (identifier + name); no fields are
+ * configured on the integration itself.
+ */
+export const pagerdutyConfig: IConfigCredential[] = [];
+
+/**
+ * Opsgenie is routed per subscriber: the API integration key and region live
+ * on the per-subscriber `ChannelConnection.auth`, provisioned via
+ * `POST /v1/channel-endpoints` with `type: opsgenie_integration`. The env-level
+ * integration record is an anchor only (identifier + name); no fields are
+ * configured on the integration itself.
+ */
+export const opsgenieConfig: IConfigCredential[] = [];
+
+/**
+ * Grafana is routed per subscriber: the IRM/OnCall incoming-webhook URL and
+ * optional bearer token live encrypted on the per-subscriber
+ * `ChannelEndpoint.endpoint`, provisioned via `POST /v1/channel-endpoints`
+ * with `type: grafana_oncall_integration`. The env-level integration record
+ * is an anchor only (identifier + name); no fields are configured on the
+ * integration itself.
+ */
+export const grafanaConfig: IConfigCredential[] = [];
+
+export const toolWebhookConfig: IConfigCredential[] = [
+  {
+    key: CredentialsKeyEnum.RoutingMode,
+    displayName: 'Routing Mode',
+    type: 'dropdown',
+    description: 'Static delivers to one integration URL; dynamic routes per subscriber endpoint',
+    required: false,
+    value: 'static',
+    dropdown: [
+      { name: 'Static', value: 'static' },
+      { name: 'Dynamic', value: 'dynamic' },
+    ],
+  },
+  {
+    key: CredentialsKeyEnum.Method,
+    displayName: 'HTTP Method',
+    type: 'dropdown',
+    required: true,
+    value: 'POST',
+    dropdown: [
+      { name: 'POST', value: 'POST' },
+      { name: 'PUT', value: 'PUT' },
+      { name: 'PATCH', value: 'PATCH' },
+    ],
+  },
+  {
+    key: CredentialsKeyEnum.WebhookUrl,
+    displayName: 'Endpoint URL',
+    type: 'string',
+    description: 'Webhook URL used in static routing mode',
+    required: false,
+  },
+  {
+    key: CredentialsKeyEnum.Headers,
+    displayName: 'Headers',
+    type: 'textarea',
+    description: 'Default request headers as a JSON key/value object string',
+    required: false,
+  },
+  {
+    key: CredentialsKeyEnum.Body,
+    displayName: 'Body',
+    type: 'textarea',
+    description: 'Default request body as a JSON key/value object string',
+    required: false,
+  },
+  {
+    key: CredentialsKeyEnum.SecretKey,
+    displayName: 'Signing Secret',
+    type: 'string',
+    description: 'Optional HMAC secret used to sign webhook calls (X-Novu-Signature)',
+    required: false,
+  },
 ];

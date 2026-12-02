@@ -19,6 +19,7 @@ export const Channel = {
   Sms: "sms",
   Chat: "chat",
   Push: "push",
+  Tool: "tool",
 } as const;
 /**
  * The channel type (email, sms, push, chat, etc.).
@@ -28,7 +29,8 @@ export type Channel = ClosedEnum<typeof Channel>;
 /**
  * The provider identifier (e.g., sendgrid, twilio, slack, etc.).
  */
-export const ProviderId = {
+export const GetChannelConnectionResponseDtoProviderId = {
+  Anypost: "anypost",
   Emailjs: "emailjs",
   Mailgun: "mailgun",
   Mailjet: "mailjet",
@@ -51,6 +53,7 @@ export const ProviderId = {
   EmailWebhook: "email-webhook",
   Braze: "braze",
   NovuEmailAgent: "novu-email-agent",
+  AgentEmailInbox: "agent-email-inbox",
   Nexmo: "nexmo",
   Plivo: "plivo",
   Sms77: "sms77",
@@ -88,6 +91,7 @@ export const ProviderId = {
   Sinch: "sinch",
   IsendproSms: "isendpro-sms",
   CmTelecom: "cm-telecom",
+  RuachSms: "ruach-sms",
   Fcm: "fcm",
   Apns: "apns",
   Expo: "expo",
@@ -99,7 +103,9 @@ export const ProviderId = {
   Novu: "novu",
   Slack: "slack",
   Discord: "discord",
+  GoogleChat: "google-chat",
   Msteams: "msteams",
+  WebexMessaging: "webex-messaging",
   Mattermost: "mattermost",
   Ryver: "ryver",
   Zulip: "zulip",
@@ -107,13 +113,27 @@ export const ProviderId = {
   Getstream: "getstream",
   RocketChat: "rocket-chat",
   WhatsappBusiness: "whatsapp-business",
+  Line: "line",
   ChatWebhook: "chat-webhook",
   NovuSlack: "novu-slack",
+  Telegram: "telegram",
+  Sendblue: "sendblue",
+  PhotonImessage: "photon-imessage",
+  NovuWebChat: "novu-web-chat",
+  Anthropic: "anthropic",
+  NovuAnthropic: "novu-anthropic",
+  AnthropicAws: "anthropic-aws",
+  Pagerduty: "pagerduty",
+  Opsgenie: "opsgenie",
+  Grafana: "grafana",
+  ToolWebhook: "tool-webhook",
 } as const;
 /**
  * The provider identifier (e.g., sendgrid, twilio, slack, etc.).
  */
-export type ProviderId = ClosedEnum<typeof ProviderId>;
+export type GetChannelConnectionResponseDtoProviderId = ClosedEnum<
+  typeof GetChannelConnectionResponseDtoProviderId
+>;
 
 export type GetChannelConnectionResponseDto = {
   /**
@@ -127,7 +147,7 @@ export type GetChannelConnectionResponseDto = {
   /**
    * The provider identifier (e.g., sendgrid, twilio, slack, etc.).
    */
-  providerId: ProviderId | null;
+  providerId: GetChannelConnectionResponseDtoProviderId | null;
   /**
    * The identifier of the integration to use for this channel endpoint.
    */
@@ -157,8 +177,9 @@ export const Channel$inboundSchema: z.ZodNativeEnum<typeof Channel> = z
   .nativeEnum(Channel);
 
 /** @internal */
-export const ProviderId$inboundSchema: z.ZodNativeEnum<typeof ProviderId> = z
-  .nativeEnum(ProviderId);
+export const GetChannelConnectionResponseDtoProviderId$inboundSchema:
+  z.ZodNativeEnum<typeof GetChannelConnectionResponseDtoProviderId> = z
+    .nativeEnum(GetChannelConnectionResponseDtoProviderId);
 
 /** @internal */
 export const GetChannelConnectionResponseDto$inboundSchema: z.ZodType<
@@ -168,7 +189,9 @@ export const GetChannelConnectionResponseDto$inboundSchema: z.ZodType<
 > = z.object({
   identifier: z.string(),
   channel: z.nullable(Channel$inboundSchema),
-  providerId: z.nullable(ProviderId$inboundSchema),
+  providerId: z.nullable(
+    GetChannelConnectionResponseDtoProviderId$inboundSchema,
+  ),
   integrationIdentifier: z.nullable(z.string()),
   subscriberId: z.nullable(z.string()),
   contextKeys: z.array(z.string()),
